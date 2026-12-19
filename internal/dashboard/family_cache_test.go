@@ -9,8 +9,23 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Laky-64/appleservices/icloud"
 	"github.com/Laky-64/appleservices/internal/control"
 )
+
+func TestListAccountsUsesPersonalPaidStorage(t *testing.T) {
+	account := &Account{ID: "subscriber", Dir: t.TempDir()}
+	server := &Server{accounts: []*Account{account}}
+	for _, paid := range []uint64{50 << 30, 0} {
+		if _, err := writeStorageCache(account, &icloud.StorageInfo{TotalBytes: 50 << 30, PaidBytes: paid}); err != nil {
+			t.Fatal(err)
+		}
+		got := server.listAccounts(context.Background())[0]
+		if got.ICloudPlus != (paid > 0) || got.FamilyOrganizer {
+			t.Fatal("personal subscription was confused with shared capacity or family organizer status")
+		}
+	}
+}
 
 func TestListAccountsResolvesOrganizerForEveryCachedMember(t *testing.T) {
 	root := t.TempDir()
@@ -70,6 +85,27 @@ func TestFamilyCacheRoundTripAndReplacement(t *testing.T) {
 	}
 	if runtime.GOOS != "windows" && info.Mode().Perm()&0077 != 0 {
 		t.Fatalf("family cache permissions are not owner-only: %v %#o", err, info.Mode().Perm())
+	}
+}
+
+func TestLegacyNegativeFamilyCacheRequiresRevalidation(t *testing.T) {
+	account := &Account{ID: "organizer", Dir: t.TempDir()}
+	for _, member := range []bool{false, true} {
+		record := familyCacheRecord{Version: 1, AccountID: account.ID, CheckedAt: time.Now().UTC(), Family: control.FamilyInfo{Member: member, Organizer: member}}
+		data, _ := json.Marshal(record)
+		if err := os.WriteFile(familyCachePath(account), data, 0600); err != nil {
+			t.Fatal(err)
+		}
+		got, _, _ := readFamilyCache(account)
+		if (got != nil) != member {
+			t.Fatalf("legacy membership %v accepted incorrectly", member)
+		}
+	}
+	if _, err := writeFamilyCache(account, &control.FamilyInfo{Member: false, Eligible: true, EligibilityKnown: true}); err != nil {
+		t.Fatal(err)
+	}
+	if got, _, _ := readFamilyCache(account); got == nil || got.Member {
+		t.Fatal("validated negative status not preserved")
 	}
 }
 

@@ -18,6 +18,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Laky-64/appleservices/gsa"
 	"github.com/Laky-64/appleservices/internal/backgroundexec"
 	"github.com/Laky-64/appleservices/internal/sap"
 	"howett.net/plist"
@@ -52,7 +53,7 @@ func (skillPythonTransport) RoundTrip(req *http.Request) (*http.Response, error)
 	if err != nil {
 		return nil, errors.New("cannot encode private request")
 	}
-	command := exec.CommandContext(req.Context(), "python", "tools/skill-store-transport.py")
+	command := exec.CommandContext(req.Context(), "python", "-X", "utf8", "-u", "tools/skill-store-transport.py")
 	backgroundexec.Configure(command)
 	command.Stdin = bytes.NewReader(input)
 	var output bytes.Buffer
@@ -104,6 +105,7 @@ func skillMatchedHTTPTransport() http.RoundTripper {
 		MinVersion:       tls.VersionTLS12,
 		CurvePreferences: []tls.CurveID{tls.X25519, tls.CurveP256, tls.CurveP384, tls.CurveP521},
 	}
+	gsa.ApplyGlobalProxy(transport)
 	return transport
 }
 
@@ -140,7 +142,14 @@ func AuthenticateSignedSkillStore(ctx context.Context, appleID, password string,
 // AuthenticateMatchedSkillStore preserves the authenticate/setup/certificate
 // tuple returned by one Apple Store bag without process-global diagnostics.
 func AuthenticateMatchedSkillStore(ctx context.Context, appleID, password string, headers map[string]string, codeProvider func() (string, error)) (*StoreCommerceSession, error) {
-	session, err := authenticateSignedSkillStoreMode(ctx, appleID, password, headers, false, true, skillMatchedHTTPTransport(), codeProvider)
+	transport := skillMatchedHTTPTransport()
+	if os.Getenv("APPLESERVICES_SKILL_HTTP_PYTHON") == "1" {
+		transport = skillPythonTransport{}
+	}
+	session, err := authenticateSignedSkillStoreMode(ctx, appleID, password, headers, false, true, transport, codeProvider)
+	if ctx.Err() != nil {
+		return nil, &StorageError{Stage: "purchase-store-timeout"}
+	}
 	if err == nil || !storeRoutingFailure(err) || os.Getenv("APPLESERVICES_SKILL_HTTP_PYTHON") == "1" {
 		return session, err
 	}
@@ -150,7 +159,7 @@ func AuthenticateMatchedSkillStore(ctx context.Context, appleID, password string
 
 func storeRoutingFailure(err error) bool {
 	var failure *StorageError
-	if !errors.As(err, &failure) || failure.Stage != "purchase-store-authentication" {
+	if !errors.As(err, &failure) || failure.Stage != "purchase-store-authentication" || failure.Hint == "after-store-challenge" {
 		return false
 	}
 	switch failure.HTTPStatus {
@@ -191,7 +200,7 @@ func authenticateSignedSkillStoreMode(ctx context.Context, appleID, password str
 		bag.AuthEndpoint = u.String()
 	}
 	fmt.Printf("Apple bag Store endpoint: %s\n", safeEndpointLabel(u))
-	signer, err := sap.NewSigner(ctx, sap.Config{SetupURL: bag.SetupURL, CertificateURL: bag.CertificateURL, Version: bag.Version, HardwareID: hardware})
+	signer, err := sap.NewSigner(ctx, sap.Config{Client: client, SetupURL: bag.SetupURL, CertificateURL: bag.CertificateURL, Version: bag.Version, HardwareID: hardware})
 	if err != nil {
 		client.CloseIdleConnections()
 		return nil, &StorageError{Stage: "purchase-store-sap"}
@@ -209,7 +218,7 @@ func authenticateSkillStoreConfigured(ctx context.Context, client *http.Client, 
 }
 
 func authenticateSkillStoreConfiguredMode(ctx context.Context, client *http.Client, endpoint, guid, appleID, password, agent string, headers map[string]string, signer sap.ActionSigner, referenceWire bool, codeProvider func() (string, error)) (*StoreCommerceSession, error) {
-	maxAttempts := 20
+	maxAttempts := 4
 	if raw := os.Getenv("APPLESERVICES_SKILL_AUTH_ATTEMPTS"); raw != "" {
 		limit, err := strconv.Atoi(raw)
 		if err != nil || limit < 1 || limit > 100 {
@@ -220,7 +229,7 @@ func authenticateSkillStoreConfiguredMode(ctx context.Context, client *http.Clie
 	needsCode := false
 	challengeCode := ""
 	defer func() { challengeCode = "" }()
-	for attempt, redirects := 1, 0; attempt <= maxAttempts; attempt++ {
+	for attempt, redirects := 1, 0; ; {
 		code := challengeCode
 		var err error
 		if codeProvider != nil && needsCode && challengeCode == "" {
@@ -261,6 +270,9 @@ func authenticateSkillStoreConfiguredMode(ctx context.Context, client *http.Clie
 		code = ""
 		if err != nil {
 			client.CloseIdleConnections()
+			if ctx.Err() != nil {
+				return nil, &StorageError{Stage: "purchase-store-timeout"}
+			}
 			return nil, &StorageError{Stage: "purchase-store-transport"}
 		}
 		data, readErr := io.ReadAll(io.LimitReader(resp.Body, maxStoreBagBytes+1))
@@ -290,7 +302,13 @@ func authenticateSkillStoreConfiguredMode(ctx context.Context, client *http.Clie
 				if errors.As(err, &failure) && failure.Stage == "purchase-store-2fa" && codeProvider != nil {
 					if !needsCode {
 						needsCode = true
+						// An Apple-requested challenge is not a routing retry.
+						// Reserve one response even when it arrives on the last attempt.
+						if attempt == maxAttempts {
+							maxAttempts++
+						}
 						fmt.Println("Apple requests Store 2FA; continuing with the same cookie jar")
+						attempt++
 						continue
 					}
 					failure.Stage = "purchase-store-code-unverified"
@@ -305,8 +323,12 @@ func authenticateSkillStoreConfiguredMode(ctx context.Context, client *http.Clie
 			client.CloseIdleConnections()
 			return nil, &StorageError{Stage: "purchase-store-rate-limited", HTTPStatus: 429}
 		}
+		if resp.Header.Get("Retry-After") != "" {
+			client.CloseIdleConnections()
+			return nil, &StorageError{Stage: "purchase-store-backoff", HTTPStatus: resp.StatusCode}
+		}
 		if resp.StatusCode >= 300 && resp.StatusCode < 400 && resp.Header.Get("Location") != "" {
-			if redirects >= 4 {
+			if redirects >= 4 || (resp.StatusCode != 301 && resp.StatusCode != 302 && resp.StatusCode != 307 && resp.StatusCode != 308) {
 				return nil, &StorageError{Stage: "purchase-store-redirect", HTTPStatus: resp.StatusCode}
 			}
 			endpoint, err = validStoreRedirect(endpoint, resp.Header.Get("Location"))
@@ -314,6 +336,8 @@ func authenticateSkillStoreConfiguredMode(ctx context.Context, client *http.Clie
 				return nil, &StorageError{Stage: "purchase-store-redirect", HTTPStatus: resp.StatusCode}
 			}
 			redirects++
+			// Navigation belongs to the same authentication attempt. Keep its
+			// routing budget, credential body and challenge code unchanged.
 			continue
 		}
 		switch resp.StatusCode {
@@ -321,7 +345,7 @@ func authenticateSkillStoreConfiguredMode(ctx context.Context, client *http.Clie
 		case 403:
 			if !strings.Contains(strings.ToLower(string(data)), "<html") || resp.Header.Get("Apple-Originating-System") != "" || resp.Header.Get("X-Responding-Instance") != "" {
 				client.CloseIdleConnections()
-				return nil, &StorageError{Stage: "purchase-store-authentication", HTTPStatus: 403}
+				return nil, &StorageError{Stage: "purchase-store-rejected", HTTPStatus: 403}
 			}
 		default:
 			client.CloseIdleConnections()
@@ -329,15 +353,19 @@ func authenticateSkillStoreConfiguredMode(ctx context.Context, client *http.Clie
 		}
 		if attempt == maxAttempts {
 			client.CloseIdleConnections()
-			return nil, &StorageError{Stage: "purchase-store-authentication", HTTPStatus: resp.StatusCode}
+			failure := &StorageError{Stage: "purchase-store-authentication", HTTPStatus: resp.StatusCode}
+			if needsCode {
+				failure.Hint = "after-store-challenge"
+			}
+			return nil, failure
 		}
 		select {
 		case <-ctx.Done():
-			return nil, &StorageError{Stage: "purchase-store-authentication", HTTPStatus: resp.StatusCode}
+			return nil, &StorageError{Stage: "purchase-store-timeout"}
 		case <-time.After(time.Second):
 		}
+		attempt++
 	}
-	return nil, &StorageError{Stage: "purchase-store-authentication"}
 }
 
 // SavePrivateSkillSession retains commerce credentials only in a new private
@@ -404,6 +432,9 @@ func (s *StoreCommerceSession) skillRequest(ctx context.Context, method, endpoin
 		return nil, 0, &StorageError{Stage: "purchase-skill-request"}
 	}
 	s.identity.setHeaders(req)
+	if s.commerceUserAgent != "" {
+		agent = s.commerceUserAgent
+	}
 	req.Header.Set("User-Agent", agent)
 	req.Header.Set("Accept", "application/json, application/x-apple-plist, text/html")
 	if contentType != "" {
@@ -430,12 +461,18 @@ func (s *StoreCommerceSession) skillRequest(ctx context.Context, method, endpoin
 		}
 	}
 	if resp.StatusCode != 200 {
+		if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+			s.invalidateCommerceSession()
+		}
 		return data, resp.StatusCode, &StorageError{Stage: "purchase-skill-response", HTTPStatus: resp.StatusCode}
 	}
 	return data, resp.StatusCode, nil
 }
 
 func (s *StoreCommerceSession) skillBuy(ctx context.Context, q url.Values) (map[string]any, error) {
+	if s == nil || s.identity == nil || !s.MatchesAccount(s.identity.DSID) {
+		return nil, &StorageError{Stage: "purchase-store-session"}
+	}
 	values := map[string]any{}
 	for key, vs := range q {
 		if len(vs) != 1 {
@@ -477,6 +514,9 @@ func (s *StoreCommerceSession) skillBuy(ctx context.Context, q url.Values) (map[
 // SubmitSkillPurchase sends the skill's native offer, and at most one exact
 // Apple-issued auto-renew confirmation. It never uses presentOffers POST.
 func (s *StoreCommerceSession) SubmitSkillPurchase(ctx context.Context, info *StoragePlanInfo, target PurchaseTarget, expectedTerms string) (*PurchaseResult, error) {
+	if s == nil || s.identity == nil || !s.MatchesAccount(s.identity.DSID) {
+		return nil, &StorageError{Stage: "purchase-store-session"}
+	}
 	if err := ValidatePurchaseTarget(info, target); err != nil {
 		return nil, err
 	}
@@ -505,8 +545,8 @@ func (s *StoreCommerceSession) SubmitSkillPurchase(ctx context.Context, info *St
 			return nil, err
 		}
 	}
-	if failure, ok := r["failureType"]; ok && fmt.Sprint(failure) != "" && fmt.Sprint(failure) != "0" {
-		return nil, &StorageError{Stage: "purchase-skill-buy", HTTPStatus: 200, AppleCode: fmt.Sprint(failure)}
+	if err := s.checkSkillPurchaseRejection(r); err != nil {
+		return nil, err
 	}
 	if dialog, ok := r["dialog"].(map[string]any); ok {
 		action, _ := dialog["okButtonAction"].(map[string]any)
@@ -531,13 +571,57 @@ func (s *StoreCommerceSession) SubmitSkillPurchase(ctx context.Context, info *St
 			return nil, err
 		}
 	}
-	if failure, ok := r["failureType"]; ok && fmt.Sprint(failure) != "" && fmt.Sprint(failure) != "0" {
-		return nil, &StorageError{Stage: "purchase-skill-buy", HTTPStatus: 200, AppleCode: fmt.Sprint(failure)}
+	if err := s.checkSkillPurchaseRejection(r); err != nil {
+		return nil, err
 	}
 	if r["jingleDocType"] == "purchaseSuccess" && r["jingleAction"] == "purchaseProduct" && fmt.Sprint(r["status"]) == "0" {
 		return &PurchaseResult{State: "completed", HTTPStatus: 200}, nil
 	}
 	return &PurchaseResult{State: "verification-pending", HTTPStatus: 200}, nil
+}
+
+func (s *StoreCommerceSession) checkSkillPurchaseRejection(response map[string]any) error {
+	err := skillPurchaseRejection(response)
+	var failure *StorageError
+	if errors.As(err, &failure) && failure.Stage == "purchase-store-token-expired" {
+		s.invalidateCommerceSession()
+	}
+	return err
+}
+
+// Retain only a numeric failure code and a coarse category. Messages, dialog
+// URLs and the rest of the authenticated response must not reach the dashboard.
+func skillPurchaseRejection(response map[string]any) error {
+	failure := response["failureType"]
+	if failure == nil || fmt.Sprint(failure) == "" || fmt.Sprint(failure) == "0" {
+		return nil
+	}
+	code := ""
+	if raw := fmt.Sprint(failure); len(raw) <= 12 {
+		if _, err := strconv.ParseInt(raw, 10, 32); err == nil {
+			code = raw
+		}
+	}
+	// The pinned native Store client defines 2034 as PasswordTokenExpired.
+	// A successful subscription-list read does not override a purchase rejection.
+	if code == "2034" {
+		return &StorageError{Stage: "purchase-store-token-expired", HTTPStatus: 200, AppleCode: code, Hint: "sign-in-required"}
+	}
+	var messages []string
+	for _, key := range []string{"customerMessage", "failureMessage"} {
+		if value, ok := response[key].(string); ok {
+			messages = append(messages, value)
+		}
+	}
+	if dialog, ok := response["dialog"].(map[string]any); ok {
+		for _, key := range []string{"dialogId", "message", "title"} {
+			if value, ok := dialog[key].(string); ok {
+				messages = append(messages, value)
+			}
+		}
+	}
+	return &StorageError{Stage: "purchase-skill-buy", HTTPStatus: 200, AppleCode: code,
+		Hint: storeResponseHint([]byte(strings.Join(messages, "\n")), "")}
 }
 
 func safePurchaseField(v any) string {

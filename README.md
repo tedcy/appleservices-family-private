@@ -1,5 +1,11 @@
 # appleservices — iCloud 登录与 Windows 验证码
 
+> [!WARNING]
+> 本项目是非官方、仅限非商业用途的源码公开项目，与 Apple Inc. 无关联或授权关系。
+> 使用者必须仅操作自己拥有或获明确授权的账号与设备，并自行承担账号风控、锁定、
+> 会话失效、数据丢失、订阅或费用变化等风险。严禁商用；下载、运行或分发即表示接受
+> [许可证](LICENSE)和[免责声明](DISCLAIMER.md)。权利投诉见[下架政策](TAKEDOWN.md)。
+
 这个版本提供设备身份认证、Apple ID 登录、双重验证和 iCloud 登录令牌获取。
 普通登录成功获取 `mmeAuthToken` 后结束，不恢复钥匙串，不读取密码、照片或联系人。
 可选的 Windows 验证码入口会登记设备、查询设备状态和监听 AuthKit 登录请求。
@@ -8,6 +14,10 @@
 不保证本程序出现在 Apple 账号设备列表，也不表示它成为能接收后续 2FA 的受信任设备。
 `state/device.json` 保存稳定认证身份。普通登录的验证码需手动输入；
 Windows 本机验证码入口见下文。
+
+iCloud+ 开通与礼品卡付款准备见 [开通流程](docs/icloud-purchase.md)：官方客户端兑换 → 面板预检查 → 确认订阅 → 核验付费容量。
+
+新增[礼品卡协议兑换](docs/gift-card-protocol.md)：无需打开 Apple Music；会话准备已实测，新的礼品卡实际入账仍待验收。
 
 ## Windows 运行
 
@@ -33,6 +43,35 @@ Windows 本机验证码入口见下文。
 
 程序默认使用公共 anisette 服务池。设备标识及 provisioning 数据会发送给选用的 anisette 服务；
 账号密码和验证码由本程序直接提交 Apple 的登录接口。
+
+### 构建 Store 认证组件
+
+面板的 iCloud+ 购买预检查需要 `bin/storeauth.exe`。在项目目录运行：
+
+```powershell
+.\tools\storeauth\build.ps1
+# 可选：提前下载认证运行时资源，不登录账号或提交购买
+.\tools\storeauth\build.ps1 -Prepare
+```
+
+脚本从独立的 `tools/storeauth` 模块构建组件，默认加载
+`D:\appleservices-deps\environment.ps1`，可用 `-EnvironmentFile` 指定其他环境文件。
+Go 依赖和工具链缓存沿用该文件配置；运行时资源使用 `APPLESERVICES_CACHE_DIR`，
+未设置时缓存到 `D:\appleservices-deps\runtime-cache`，与一键启动面板一致。
+脚本退出时恢复原工作目录和环境变量。更新认证组件后重新构建，再运行 `run-ui.ps1`。
+
+### 家庭共享组件
+
+面板的家庭状态查询、成员管理和共享储存操作依赖 `bin/familyinspect.exe`。
+一键启动 `run-ui.ps1` 会在组件缺失时自动构建，已运行的面板无需重启。
+更新家庭工具源码后可手动重建：
+
+```powershell
+.\tools\familyinspect\build.ps1
+```
+
+构建沿用 `D:\appleservices-deps\environment.ps1` 中的依赖和缓存配置，
+不登录账号或更改家庭成员；二进制不提交到仓库。
 
 ## 命令行
 
@@ -100,6 +139,11 @@ _ = client
 状态目录含敏感认证数据，请保存在当前用户可访问的目录，不要上传到 Git。
 默认的 `state/` 已加入 `.gitignore`；使用自定义目录时自行排除。
 
+后台启动、续期与推送重连的关键日志带 UTC 时间。传输错误只记录
+`timeout`、`dns`、`tls`、`eof` 等固定类别，不记录请求 URL 或原始网络错误。
+`runtime.json` 的 `build` 保存后台构建版本；面板 `/api/view` 的 `build` 与
+`status.build` 分别标识面板和所选后台。旧后台未上报版本时不推断其版本。
+
 ## 登录流程与修复
 
 1. 获取 anisette 设备认证头。
@@ -135,6 +179,20 @@ go test ./...
 go vet ./...
 ```
 
+Windows 竞态检测使用 `tools/test-race.ps1`，需要带 MinGW-w64 8+ 运行库的
+64 位 GCC（旧 Dev-C++ GCC 4.9.2 不满足要求）。脚本检查 `libsynchronization.a`，
+启用 cgo，并限制构建并发；退出后恢复环境变量和工作目录。
+
+```powershell
+.\tools\test-race.ps1 -Compiler 'D:\appleservices-deps\race-toolchain\gcc-16.2.0-mingw14\mingw64\bin\gcc.exe'
+# 可选：用已缓存的官方 DLL 验证原生补丁与实际模拟执行，不下载资源或登录账号
+.\tools\test-race.ps1 -Compiler 'D:\path\to\gcc.exe' -Packages './internal/sap/unicorn' -UnicornLibrary 'D:\path\to\libunicorn.dll'
+```
+
+也可通过 `APPLESERVICES_RACE_CC` 指定编译器。兼容运行库要求见
+[Go 官方文档](https://go.dev/doc/articles/race_detector#Requirements)，便携 GCC 可从
+[WinLibs](https://winlibs.com/) 获取；工具链应放在仓库外。
+
 测试使用本地模拟认证和本地 HTTP 服务，不访问真实 Apple 账号。
 本次已使用用户授权账号完成真实短信验证和 iCloud 登录，并使用保存的会话再次通过密码认证及 iCloud 令牌交换，未再次要求验证码。
 未验证其他账号。随后已通过本机 Apple 推送服务取得真实令牌，设备登记请求被接受，
@@ -157,9 +215,15 @@ go vet ./...
 点击“停止后台”才清理连接；设备身份与 Cookie 会保留。
 
 面板沿用 `state/`。已支持控制接口的后台会直接接入；旧版后台需要用同一账号重新连接一次。
-密码只在当前进程内用于认证和续登录，不保存到文件。
+选择记住密码时，Windows 会用当前用户的 DPAPI 加密保存密码。未选择时，定时续期也会优先复用当前会话。
 验证码仅通过本机响应显示，60 秒后隐藏；隐藏时间不代表 Apple 的验证码有效期。
 面板及后台控制仅监听回环地址，校验主机、来源和随机控制凭据，页面不加载外部脚本或字体。
+
+添加账号后，iCloud 激活和邮箱设置仍会自动执行。美区 iTunes 仅在点击“开通美区 iTunes”后开通，旧版待执行任务不会自动补跑。
+网络中断后，每个续期周期最多定时复查三次。推送恢复可提前复查一次，两种复查都只检查已有会话。
+查询容量或套餐不会重新申请 iCloud 授权。仅默认容量地址返回 401 时，不会提交账号密码。
+如果设备列表返回 401 但 iCloud 仍可用，后台会保留会话，在下次正常续期时复核。
+正常续期确认会话过期后仍可自动重新登录。收到 Apple 账户限制时，后台停止该账号的活动并保留本地记录。
 
 首次运行脚本会编译面板与后台，需要 Go 和前述 Windows 本机依赖。
 可使用 `-NoOpen` 不自动打开浏览器，或使用 `-Port` 更改端口。
@@ -217,7 +281,23 @@ OpenBubbles 1.18.800.0 Windows 模块。此机器已有对应 Store 包缓存，
 
 原始源码保存在 Git 的初始提交 `d6fb108`，也有 `backups/original-source.zip` 备份。
 
-MIT License；与 Apple 无关联。
+## 许可与使用边界
+
+本仓库从当前版本起采用 [PolyForm Noncommercial License 1.0.0](LICENSE)，属于源码公开
+（source-available），不是 OSI 定义的开源软件。允许个人学习、研究、实验以及许可证列明的
+非商业组织用途；不允许以盈利、收费服务、商业产品、商业内部应用或其他预期商业利益为目的使用。
+需要商业使用时，必须事先取得相关权利人的单独书面授权。
+
+仓库包含此前在 MIT 许可下发布的原始代码和其他独立许可组件；既有授权不能被追溯撤销，
+这些部分继续遵循其原许可证。具体范围与版权通知见[第三方通知](THIRD_PARTY_NOTICES.md)。
+
+本项目与 Apple Inc. 没有隶属、合作、授权、认可或担保关系。软件按“现状”提供，不保证可用、
+安全、准确或持续兼容。使用者须仅操作自己拥有或获明确授权的账号、设备和数据，并自行遵守法律与
+Apple 服务条款；在适用法律允许的最大范围内，作者、维护者和贡献者不承担使用或无法使用本项目
+造成的损失。项目方没有维护、支持或继续公开的义务，可随时限制访问、归档或删除仓库；收到可信的
+权利通知时可先下架相关内容或整个仓库。完整风险边界见[免责声明](DISCLAIMER.md)，投诉处理见
+[权利通知与下架政策](TAKEDOWN.md)。
+
 ## Multiple accounts
 
 Each account must run with its own state directory. This keeps the Apple

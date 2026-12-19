@@ -3,6 +3,7 @@ package appleservices
 import (
 	"context"
 	"errors"
+	"strings"
 	"time"
 
 	"github.com/Laky-64/appleservices/icloud"
@@ -12,6 +13,36 @@ type StorageInfo = icloud.StorageInfo
 type StoragePlanInfo = icloud.StoragePlanInfo
 type PurchaseTarget = icloud.PurchaseTarget
 type PurchaseResult = icloud.PurchaseResult
+
+// StorePurchaseSessionReady reports local, in-memory availability only. Apple
+// may still expire or reject the credentials on a subsequent request.
+func (l *Login) StorePurchaseSessionReady() bool {
+	return l != nil && !l.needsTwoFactor && l.client != nil && l.storeCommerce.MatchesAccount(l.client.DSID)
+}
+
+// InheritStorePurchaseSession preserves the original HTTP client, cookie jar
+// and physical Store identity after a fully authenticated same-account renewal.
+// Reusable framework authentication state survives an expired commerce token,
+// but the return value reports only a ready commerce session.
+// It must not be used for a user-requested account validation or reconnection.
+// No commerce credential is serialized or copied to another account.
+func (l *Login) InheritStorePurchaseSession(previous *Login) bool {
+	if l == nil || l.needsTwoFactor || l.client == nil || previous == nil || previous.needsTwoFactor || previous.client == nil {
+		return false
+	}
+	if strings.TrimSpace(l.creds.AppleID) == "" || !strings.EqualFold(l.creds.AppleID, previous.creds.AppleID) ||
+		l.client.DSID == "" || l.client.DSID != previous.client.DSID || l.client.ADSID == "" || l.client.ADSID != previous.client.ADSID {
+		return false
+	}
+	if previous.storeCommerce == nil || (!previous.StorePurchaseSessionReady() &&
+		!previous.storeCommerce.CanReuseFrameworkState(previous.creds.AppleID, previous.client.DSID)) {
+		return false
+	}
+	if l.storeCommerce == nil {
+		l.storeCommerce = previous.storeCommerce
+	}
+	return l.StorePurchaseSessionReady()
+}
 
 func (l *Login) PreviewStoragePurchase(ctx context.Context) (*icloud.StoreFormInfo, error) {
 	info, err := l.StoragePlanInfo(ctx)
@@ -43,7 +74,11 @@ func (l *Login) CheckStoragePurchaseSession(ctx context.Context, code string) (*
 	if err != nil {
 		return nil, errors.New("appleservices: Store anisette generation failed")
 	}
-	session, err := icloud.AuthenticateStore(ctx, l.creds.AppleID, l.creds.Password, code, headers)
+	hardware, err := l.accountStoreHardware()
+	if err != nil {
+		return nil, err
+	}
+	session, err := icloud.AuthenticateStoreForHardware(ctx, l.creds.AppleID, l.creds.Password, code, headers, hardware)
 	if err != nil {
 		return nil, err
 	}
@@ -51,21 +86,58 @@ func (l *Login) CheckStoragePurchaseSession(ctx context.Context, code string) (*
 	return &icloud.StoreAuthenticationInfo{Ready: true}, nil
 }
 
-// CheckSkillStoragePurchaseSession follows one matched Apple Store bag and
-// retains the same cookie session across password and Store 2FA. The provider
-// is called only after Apple requests a verification code.
+// CheckSkillStoragePurchaseSession uses the native framework helper, including
+// Apple's Store-specific machine provisioning. Passwords and codes stay in
+// memory; an opt-in OS-protected store can retain the resulting session tokens.
 func (l *Login) CheckSkillStoragePurchaseSession(ctx context.Context, codeProvider func() (string, error)) (*icloud.StoreAuthenticationInfo, error) {
 	if l.needsTwoFactor || l.client == nil {
 		return nil, errors.New("appleservices: complete iCloud login before Store authentication")
 	}
 	if l.storeCommerce.MatchesAccount(l.client.DSID) {
+		if _, err := l.storeCommerce.ReadSkillSubscription(ctx); err == nil {
+			return &icloud.StoreAuthenticationInfo{Ready: true}, nil
+		} else if l.storeCommerce.MatchesAccount(l.client.DSID) {
+			// A network/service failure must not trigger a password login.
+			return nil, err
+		}
+	}
+	if l.storeCommerce.NeedsReauthentication() {
+		if err := l.saveStorePurchaseSession(); err != nil {
+			return nil, &icloud.StorageError{Stage: "purchase-store-checkpoint-save"}
+		}
+	}
+	if restored, err := l.RestoreStorePurchaseSession(ctx); err != nil {
+		return nil, err
+	} else if restored {
 		return &icloud.StoreAuthenticationInfo{Ready: true}, nil
 	}
-	headers, err := l.anisette.Headers()
-	if err != nil {
-		return nil, errors.New("appleservices: Store anisette generation failed")
+	return l.authenticateSkillStoragePurchaseSession(ctx, codeProvider)
+}
+
+// RefreshSkillStoragePurchaseSession performs a new Store authentication,
+// preserving only same-account machine provisioning. It never buys anything.
+func (l *Login) RefreshSkillStoragePurchaseSession(ctx context.Context, codeProvider func() (string, error)) (*icloud.StoreAuthenticationInfo, error) {
+	if l.needsTwoFactor || l.client == nil {
+		return nil, &icloud.StorageError{Stage: "purchase-account-authentication-required"}
 	}
-	session, err := icloud.AuthenticateMatchedSkillStore(ctx, l.creds.AppleID, l.creds.Password, headers, codeProvider)
+	if l.storeCommerce != nil {
+		l.storeCommerce.InvalidateFrameworkStoreSession()
+		if err := l.saveStorePurchaseSession(); err != nil {
+			return nil, &icloud.StorageError{Stage: "purchase-store-checkpoint-save"}
+		}
+	}
+	return l.authenticateSkillStoragePurchaseSession(ctx, codeProvider)
+}
+
+func (l *Login) authenticateSkillStoragePurchaseSession(ctx context.Context, codeProvider func() (string, error)) (*icloud.StoreAuthenticationInfo, error) {
+	if l.creds.Password == "" {
+		return nil, &icloud.StorageError{Stage: "purchase-store-reconnect-required"}
+	}
+	hardware, err := l.accountStoreHardware()
+	if err != nil {
+		return nil, err
+	}
+	session, err := icloud.AuthenticateFrameworkStoreWithHardware(ctx, l.creds.AppleID, l.creds.Password, l.client.DSID, hardware, l.storeCommerce, codeProvider)
 	if err != nil {
 		return nil, err
 	}
@@ -73,47 +145,62 @@ func (l *Login) CheckSkillStoragePurchaseSession(ctx context.Context, codeProvid
 		return nil, errors.New("appleservices: Store account binding failed")
 	}
 	l.storeCommerce = session
+	if err := l.saveStorePurchaseSession(); err != nil {
+		l.storeCommerce = nil
+		return nil, &icloud.StorageError{Stage: "purchase-store-checkpoint-save"}
+	}
 	return &icloud.StoreAuthenticationInfo{Ready: true}, nil
 }
 
 // SubmitSkillStoragePurchase submits one exact allowlisted offer, then
 // verifies both Apple's subscription detail and a fresh paid quota read.
-func (l *Login) SubmitSkillStoragePurchase(ctx context.Context, target PurchaseTarget, expectedTerms string) (*PurchaseResult, error) {
-	if !l.storeCommerce.MatchesAccount(l.client.DSID) {
-		return nil, errors.New("appleservices: Store session is unavailable")
+func (l *Login) SubmitSkillStoragePurchase(ctx context.Context, target PurchaseTarget, expectedTerms string) (result *PurchaseResult, err error) {
+	if l.needsTwoFactor || l.client == nil {
+		return nil, &icloud.StorageError{Stage: "purchase-account-authentication-required"}
 	}
+	if !l.storeCommerce.MatchesAccount(l.client.DSID) {
+		return nil, &icloud.StorageError{Stage: "purchase-store-session", Hint: "local-session-unavailable"}
+	}
+	defer func() {
+		if l.storeCommerce.NeedsReauthentication() {
+			if saveErr := l.saveStorePurchaseSession(); saveErr != nil {
+				err = &icloud.StorageError{Stage: "purchase-store-checkpoint-save"}
+			}
+		}
+	}()
 	before, err := l.storeCommerce.ReadSkillSubscription(ctx)
 	if err != nil {
 		return nil, err
 	}
 	if before.Present {
-		return nil, errors.New("appleservices: an iCloud+ subscription is already active")
+		return nil, &icloud.StorageError{Stage: "purchase-existing-subscription"}
 	}
 	plans, err := l.StoragePlanInfo(ctx)
 	if err != nil {
 		return nil, err
 	}
-	result, err := l.storeCommerce.SubmitSkillPurchase(ctx, plans, target, expectedTerms)
+	result, err = l.storeCommerce.SubmitSkillPurchase(ctx, plans, target, expectedTerms)
 	if err != nil || result == nil || result.State != "completed" {
 		return result, err
 	}
 	subscription, err := l.storeCommerce.ReadSkillSubscription(ctx)
 	if err != nil || !subscription.MatchesTarget(target) {
-		return result, errors.New("appleservices: purchase returned but subscription verification is incomplete")
+		return result, &icloud.StorageError{Stage: "purchase-subscription-verification"}
 	}
 	for attempt := 0; attempt < 5; attempt++ {
 		quota, quotaErr := l.StorageInfo(ctx)
 		if quotaErr == nil && quota.TotalBytes >= target.Bytes && quota.PaidBytes >= target.Bytes {
 			result.QuotaVerified = true
+			result.VerifiedStorage = quota
 			return result, nil
 		}
 		select {
 		case <-ctx.Done():
-			return result, errors.New("appleservices: purchase returned but quota verification timed out")
+			return result, &icloud.StorageError{Stage: "purchase-quota-verification", Hint: "readback-timeout"}
 		case <-time.After(2 * time.Second):
 		}
 	}
-	return result, errors.New("appleservices: purchase returned but paid quota is not active")
+	return result, &icloud.StorageError{Stage: "purchase-quota-verification", Hint: "paid-quota-not-active"}
 }
 
 // StorageInfo continues from this project's verified delegate session. It does
@@ -126,36 +213,40 @@ func (l *Login) StorageInfo(ctx context.Context) (*StorageInfo, error) {
 	if err != nil {
 		return nil, errors.New("appleservices: storage anisette generation failed")
 	}
+	return l.readStorageInfo(ctx, headers, icloud.FetchAccountSettings, icloud.FetchStorageInfo)
+}
+
+// A quota lookup must not exchange a login credential or replace account
+// identity. Account settings can supply missing URLs using the current session.
+func (l *Login) readStorageInfo(ctx context.Context, headers map[string]string,
+	settings func(context.Context, string, string, string, map[string]string) (map[string]any, error),
+	quota func(context.Context, map[string]any, string, string, string, string, map[string]string) (*StorageInfo, error),
+) (*StorageInfo, error) {
 	c := l.client
-	// A successful delegate login can return a mobileme token before its
-	// quota configuration is populated. Refresh the delegate once in that
-	// case so a stale service-data snapshot does not permanently block quota
-	// reads.
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if !icloud.HasStorageInfoEndpoint(c.serviceData) {
-		var settings map[string]any
-		if fetchedSettings, settingsErr := icloud.FetchAccountSettings(ctx, c.DSID, c.ADSID, c.MMEAuthToken, headers); settingsErr == nil {
-			settings = fetchedSettings
-		}
-		pet, petErr := icloud.PETFromSPD(l.result.SessionPayload)
-		if petErr == nil && l.fetchDelegate != nil {
-			if refreshed, refreshErr := l.fetchDelegate(headers, l.creds.AppleID, l.adsid, pet); refreshErr == nil {
-				if refreshed.DSID != "" {
-					c.DSID = refreshed.DSID
-				}
-				if refreshed.MMEAuthToken != "" {
-					c.MMEAuthToken = refreshed.MMEAuthToken
-				}
-				c.CloudKitToken, c.serviceData = refreshed.CloudKitToken, refreshed.ServiceData
+		data, err := settings(ctx, c.DSID, c.ADSID, c.MMEAuthToken, headers)
+		if err != nil {
+			// Legacy accounts can lack the settings resource. Do not fan out
+			// after a refusal, rate limit, server failure or disconnected read.
+			var failure *icloud.StorageError
+			if !errors.As(err, &failure) || failure.Stage != "settings" ||
+				(failure.HTTPStatus != 401 && failure.HTTPStatus != 404 && failure.HTTPStatus != 405) {
+				return nil, err
 			}
-		}
-		if settings != nil {
+		} else if data != nil {
 			if c.serviceData == nil {
 				c.serviceData = map[string]any{}
 			}
-			c.serviceData["account-settings"] = settings
+			c.serviceData["account-settings"] = data
 		}
 	}
-	return icloud.FetchStorageInfo(ctx, c.serviceData, l.creds.AppleID, c.DSID, c.ADSID, c.MMEAuthToken, headers)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return quota(ctx, c.serviceData, l.creds.AppleID, c.DSID, c.ADSID, c.MMEAuthToken, headers)
 }
 
 // StoragePlanInfo returns Apple's read-only storage offer response. It does
@@ -168,20 +259,8 @@ func (l *Login) StoragePlanInfo(ctx context.Context) (*icloud.StoragePlanInfo, e
 	if err != nil {
 		return nil, errors.New("appleservices: storage plan anisette generation failed")
 	}
-	if !icloud.HasStoragePlanEndpoint(l.client.serviceData) {
-		pet, petErr := icloud.PETFromSPD(l.result.SessionPayload)
-		if petErr == nil && l.fetchDelegate != nil {
-			if refreshed, refreshErr := l.fetchDelegate(headers, l.creds.AppleID, l.adsid, pet); refreshErr == nil {
-				if refreshed.DSID != "" {
-					l.client.DSID = refreshed.DSID
-				}
-				if refreshed.MMEAuthToken != "" {
-					l.client.MMEAuthToken = refreshed.MMEAuthToken
-				}
-				l.client.CloudKitToken, l.client.serviceData = refreshed.CloudKitToken, refreshed.ServiceData
-			}
-		}
-	}
+	// Missing plan metadata uses the existing storefront fallback below.
+	// Looking up offers must not replace the active iCloud session.
 	if icloud.HasQuotaUpdateEndpoint(l.client.serviceData) {
 		info, err := icloud.FetchQuotaUpdatePlanInfo(ctx, l.client.serviceData, l.creds.AppleID, l.client.DSID, l.client.ADSID, l.client.MMEAuthToken, l.client.StorageBuyToken, headers)
 		if err == nil {
@@ -213,8 +292,7 @@ func (l *Login) StoragePlanInfo(ctx context.Context) (*icloud.StoragePlanInfo, e
 // purchase-side session exists. A non-nil result means the purchase must not
 // continue (an already paid plan).
 func (l *Login) prepareStoragePurchase(ctx context.Context, target PurchaseTarget) (*icloud.StoragePlanInfo, map[string]string, *PurchaseResult, error) {
-	// Quota lookup may refresh the delegate token. Do this before reading
-	// offers, whose private source URL includes that token.
+	// Check for an existing paid plan before reading offers.
 	quota, err := l.StorageInfo(ctx)
 	if err != nil {
 		return nil, nil, nil, &icloud.StorageError{Stage: "purchase-current-quota"}

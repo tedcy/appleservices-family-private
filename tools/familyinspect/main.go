@@ -61,8 +61,9 @@ type safeFamilySummary struct {
 	Children               int   `json:"children"`
 	Invitations            int   `json:"invitations"`
 	Pending                int   `json:"pending"`
-	Organizer              bool  `json:"organizer"`
-	StorageKnown           bool  `json:"storage_known"`
+	Organizer              bool     `json:"organizer"`
+	MemberHashes           []string `json:"member_hashes,omitempty"`
+	StorageKnown           bool     `json:"storage_known"`
 	StorageParticipating   bool  `json:"storage_participating"`
 	StorageAvailable       bool  `json:"storage_available"`
 	StorageEnabled         bool  `json:"storage_enabled"`
@@ -75,7 +76,9 @@ type safeFamilySummary struct {
 
 func decodeObject(data []byte) (map[string]any, error) {
 	var value map[string]any
-	if json.Unmarshal(data, &value) == nil {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.UseNumber()
+	if err := dec.Decode(&value); err == nil && value != nil {
 		return value, nil
 	}
 	if _, err := plist.Unmarshal(data, &value); err == nil {
@@ -118,6 +121,8 @@ func stringValue(v any) string {
 func numericIDValue(v any) string {
 	var value string
 	switch x := v.(type) {
+	case json.Number:
+		value = strings.TrimSpace(x.String())
 	case string:
 		value = strings.TrimSpace(x)
 	case int:
@@ -175,6 +180,9 @@ func summarizeFamilyMembers(members []any) (organizers, children, me int, selfOr
 
 func integerValue(v any) int64 {
 	switch x := v.(type) {
+	case json.Number:
+		value, _ := x.Int64()
+		return value
 	case int:
 		return int64(x)
 	case int64:
@@ -419,6 +427,7 @@ func run() error {
 	joinSharedStorage := flag.Bool("join-shared-storage", false, "switch this non-organizer family member to the available shared iCloud+ plan")
 	addPoolMemberDir := flag.String("add-pool-member-dir", "", "add one independently authenticated pool account through Apple's PET in-person flow")
 	removePoolMemberDir := flag.String("remove-pool-member-dir", "", "remove one current non-child pool member from this organizer's family")
+	disbandFamily := flag.Bool("disband-family", false, "disband this organizer's current family (requires sole organizer and no child accounts)")
 	targetPasswordEnv := flag.Bool("target-password-env", false, "use and immediately clear APPLESERVICES_TARGET_PASSWORD as Apple's rawFallback credential")
 	inviteAccountDir := flag.String("invite-account-dir", "", "target pool account directory for a new organizer invitation")
 	inviteOut := flag.String("invite-out", "", "new private invite checkpoint for the target account")
@@ -455,8 +464,11 @@ func run() error {
 	if *addPoolMemberDir != "" && (*removePoolMemberDir != "" || *inviteAccountDir != "" || *acceptInvite != "" || *createFamily || *shareICloudStorage) {
 		return errors.New("pool member addition must be a separate verified operation")
 	}
-	if *removePoolMemberDir != "" && (*inviteAccountDir != "" || *acceptInvite != "" || *createFamily || *shareICloudStorage || *joinSharedStorage) {
+	if *removePoolMemberDir != "" && (*inviteAccountDir != "" || *acceptInvite != "" || *createFamily || *shareICloudStorage || *joinSharedStorage || *disbandFamily) {
 		return errors.New("pool member removal must be a separate verified operation")
+	}
+	if *disbandFamily && (*inviteAccountDir != "" || *acceptInvite != "" || *createFamily || *shareICloudStorage || *joinSharedStorage || *addPoolMemberDir != "" || *removePoolMemberDir != "") {
+		return errors.New("family disband must be a separate verified operation")
 	}
 	if *joinSharedStorage && (*inviteAccountDir != "" || *acceptInvite != "" || *addPoolMemberDir != "" || *removePoolMemberDir != "") {
 		return errors.New("joining shared storage must be a separate current-member operation")
@@ -506,7 +518,7 @@ func run() error {
 	library, _ := filepath.Abs(".cache/openbubbles-store/rust_lib_bluebubbles.dll")
 	ctx, cancel := context.WithTimeout(context.Background(), 75*time.Second)
 	defer cancel()
-	native, err := nativeadi.NewClient(nativeadi.Config{LibraryPath: library, ProfileDir: profile, Python: "python", Identifier: device.Identifier, Serial: device.SerialNumber, PushToken: hardware.Push.Token})
+	native, err := nativeadi.NewClient(nativeadi.Config{LibraryPath: library, ProfileDir: profile, Python: "python", Identifier: device.Identifier, Serial: device.SerialNumber, PushToken: hardware.Push.Token, Model: device.Model, BoardID: device.BoardID})
 	if err != nil {
 		return err
 	}
@@ -588,6 +600,10 @@ func run() error {
 		if err != nil {
 			return nil, err
 		}
+		legacyDetails := u.Path == "/setup/family/getFamilyDetails"
+		if legacyDetails {
+			fresno = false
+		}
 		var body []byte
 		if fresno {
 			accountDetails := map[string]any{
@@ -602,6 +618,11 @@ func run() error {
 			}
 		}
 		request, _ := http.NewRequestWithContext(ctx, http.MethodPost, u.String(), bytes.NewReader(body))
+		if legacyDetails {
+			request.Method = http.MethodGet
+			request.Body = nil
+			request.ContentLength = 0
+		}
 		for key, value := range headers {
 			request.Header.Set(key, value)
 		}
@@ -968,43 +989,23 @@ func run() error {
 			return errors.New("cannot preserve private family response")
 		}
 	}
-	details, err := decodeObject(detailsData)
+	details, usedLegacy, err := compatibleFamilyDetails(detailsData, accepted.Session.DSID, func() ([]byte, error) {
+		request, err := newFamilyRequest(legacyFamilyDetailsURL, false)
+		if err != nil {
+			return nil, err
+		}
+		response, err := apiClient.Do(request)
+		if err != nil {
+			return nil, errors.New("家庭状态兼容查询连接失败")
+		}
+		return readLimited(response)
+	})
 	if err != nil {
-		if *createFamily {
-			return errors.New("family was created but post-action family details are unavailable")
-		}
-		eligibilityRaw := stringValue(urls["checkFamilyEligibility"])
-		if eligibilityRaw == "" {
-			return errors.New("family details unavailable and eligibility endpoint missing")
-		}
-		eligibilityRequest, requestErr := newFamilyRequest(eligibilityRaw, false)
-		if requestErr != nil {
-			return requestErr
-		}
-		eligibilityResponse, requestErr := client.Do(eligibilityRequest)
-		if requestErr != nil {
-			return fmt.Errorf("family eligibility transport failed: %w", requestErr)
-		}
-		eligibilityData, requestErr := readLimited(eligibilityResponse)
-		if requestErr != nil {
-			return requestErr
-		}
-		eligibility, decodeErr := decodeObject(eligibilityData)
-		if decodeErr != nil {
-			return errors.New("family details and eligibility returned Apple UI errors")
-		}
-		keys := make([]string, 0, len(eligibility))
-		for key := range eligibility {
-			keys = append(keys, key)
-		}
-		sort.Strings(keys)
-		eligible, hasEligible := eligibility["eligible"].(bool)
-		message := stringValue(eligibility["status-message"])
-		if len(message) > 160 {
-			message = message[:160]
-		}
-		fmt.Printf("family details unavailable; eligibility accepted; eligible-present=%t eligible=%t status-message=%q response-keys=%s; mutation-submitted=false\n", hasEligible, eligible, message, strings.Join(keys, ","))
-		return nil
+		return err
+	}
+	if usedLegacy {
+		detailsURL, _ = appleEndpoint(legacyFamilyDetailsURL)
+		fmt.Println("family membership confirmed through account-bound compatibility read")
 	}
 	eligible, eligibilityKnown := false, false
 	if !boolValue(details["is-member-of-family"]) {
@@ -1096,41 +1097,163 @@ func run() error {
 		if targetMatches != 1 || targetDSID == "" {
 			return errors.New("target pool member is not uniquely bound to the current family")
 		}
-		removeURL, removeErr := appleEndpoint(stringValue(urls["removeFromFamily"]))
-		if removeErr != nil {
-			return errors.New("Apple bag did not return a valid family removal endpoint")
-		}
-		removeBody, encodeErr := plist.Marshal(map[string]any{"member-dsid": targetDSID}, plist.XMLFormat)
-		targetDSID = ""
-		if encodeErr != nil {
-			return errors.New("cannot encode bound family removal request")
-		}
-		removeRequest, requestErr := newFamilyRequest(removeURL.String(), false)
-		if requestErr != nil {
-			return requestErr
-		}
-		removeRequest.Method = http.MethodPost
-		removeRequest.Body = io.NopCloser(bytes.NewReader(removeBody))
-		removeRequest.ContentLength = int64(len(removeBody))
-		removeRequest.Header.Set("Content-Type", "application/x-plist")
-		removeRequest.Header.Set("Accept", "application/json, text/plist, application/x-plist")
-		removeResponse, removeRequestErr := apiClient.Do(removeRequest)
-		for index := range removeBody {
-			removeBody[index] = 0
-		}
-		if removeRequestErr == nil {
-			removeData, readErr := io.ReadAll(io.LimitReader(removeResponse.Body, (2<<20)+1))
-			removeResponse.Body.Close()
-			if readErr != nil || len(removeData) > 2<<20 || removeResponse.StatusCode != http.StatusOK {
-				return fmt.Errorf("family member removal returned HTTP %d", removeResponse.StatusCode)
-			}
-			if len(bytes.TrimSpace(removeData)) > 0 {
-				removed, decodeErr := decodeObject(removeData)
-				if decodeErr == nil && familyResponseError(removed) {
-					return errors.New("Apple returned an application error for family member removal")
+		var removeDiagnostic string
+		var removeRequestErr error
+		primaryAccepted := false
+		if removeURL, removeErr := appleEndpoint(stringValue(urls["removeFromFamily"])); removeErr == nil {
+			if removeBody, encodeErr := plist.Marshal(map[string]any{"member-dsid": targetDSID}, plist.XMLFormat); encodeErr == nil {
+				if removeRequest, requestErr := newFamilyRequest(removeURL.String(), false); requestErr == nil {
+					removeRequest.Method = http.MethodPost
+					removeRequest.Body = io.NopCloser(bytes.NewReader(removeBody))
+					removeRequest.ContentLength = int64(len(removeBody))
+					removeRequest.Header.Set("Content-Type", "application/x-plist")
+					removeRequest.Header.Set("Accept", "application/json, text/plist, application/x-plist")
+					removeResponse, doErr := apiClient.Do(removeRequest)
+					for index := range removeBody {
+						removeBody[index] = 0
+					}
+					if doErr == nil {
+						removeData, readErr := io.ReadAll(io.LimitReader(removeResponse.Body, (2<<20)+1))
+						removeResponse.Body.Close()
+						if readErr == nil && len(removeData) <= 2<<20 && removeResponse.StatusCode == http.StatusOK {
+							if len(bytes.TrimSpace(removeData)) == 0 {
+								primaryAccepted = true
+							} else if removed, decodeErr := decodeObject(removeData); decodeErr == nil {
+								removeDiagnostic = fmt.Sprintf("keys=%s %s", strings.Join(sortedMapKeys(removed), ","), safeFamilyStatus(removed))
+								statusVal, hasStatus := removed["status"]
+								if !familyResponseError(removed) && (!hasStatus || fmt.Sprint(statusVal) == "0") {
+									primaryAccepted = true
+								}
+							}
+						}
+					} else {
+						removeRequestErr = doErr
+					}
 				}
 			}
 		}
+		if !primaryAccepted {
+			macDetailsURL, macDetailsErr := appleEndpoint("https://setup.icloud.com/setup/mac/family/getFamilyDetails")
+			if macDetailsErr != nil {
+				return macDetailsErr
+			}
+			macDetailsReq, macReqErr := newFamilyRequest(macDetailsURL.String(), false)
+			if macReqErr != nil {
+				return macReqErr
+			}
+			macDetailsReq.Method = http.MethodGet
+			macDetailsReq.Body = nil
+			macDetailsReq.Header.Set("Accept", "application/json; charset=UTF-8")
+			macDetailsReq.Header.Set("X-APNS-Push-Token", strings.ToUpper(fmt.Sprintf("%x", hardware.Push.Token)))
+			macDetailsReq.Header.Set("X-Mme-Setup-FCE048DE-F34F-4FAF-A6DD-6C8AC9DF0C54", "true")
+			macDetailsReq.Header.Set("X-MMe-Client-Info", "<MacBookPro15,1> <Mac OS X;13.1.0;22C65> <webclient/edf0ea6503b1 (com.apple.systempreferences.AppleIDSettings/1)>")
+			macDetailsResp, macDoErr := apiClient.Do(macDetailsReq)
+			if macDoErr != nil {
+				return fmt.Errorf("mac family details transport failed: %w", macDoErr)
+			}
+			macDetailsData, macReadErr := readLimited(macDetailsResp)
+			if macReadErr != nil {
+				return macReadErr
+			}
+			macDetails, macDecodeErr := decodeObject(macDetailsData)
+			if macDecodeErr != nil || !boolValue(macDetails["isMemberOfFamily"]) {
+				return errors.New("mac family details did not confirm active family membership")
+			}
+			macFamily, _ := macDetails["family"].(map[string]any)
+			macMembers, _ := macDetails["familyMembers"].([]any)
+			familyETag := ""
+			if rawETag, ok := macFamily["etag"]; ok && rawETag != nil {
+				if numericETag := numericIDValue(rawETag); numericETag != "" {
+					familyETag = numericETag
+				} else {
+					familyETag = strings.TrimSpace(fmt.Sprint(rawETag))
+				}
+			}
+			if familyETag == "" {
+				familyETag = strings.TrimSpace(macDetailsResp.Header.Get("ETag"))
+			}
+			organizerDSID := numericIDValue(macFamily["organizer"])
+			var targetMemberRecord map[string]any
+			macTargetMatches := 0
+			for _, rawMacMember := range macMembers {
+				macMember, _ := rawMacMember.(map[string]any)
+				if macMember == nil {
+					continue
+				}
+				memberDSID := numericIDValue(macMember["dsid"])
+				memberEmail := familyMemberAppleID(macMember)
+				if memberDSID != targetDSID && !strings.EqualFold(memberEmail, target.AppleID) {
+					continue
+				}
+				if memberDSID != targetDSID || (memberEmail != "" && !strings.EqualFold(memberEmail, target.AppleID)) {
+					return errors.New("mac family member record disagreed with Fresno member binding")
+				}
+				if organizerDSID != "" && memberDSID == organizerDSID {
+					return errors.New("refusing to remove family organizer")
+				}
+				macTargetMatches++
+				targetMemberRecord = macMember
+			}
+			if macTargetMatches != 1 || targetMemberRecord == nil {
+				return errors.New("mac family details did not uniquely match target pool member")
+			}
+			removeURL, removeErr := appleEndpoint("https://setup.icloud.com/setup/mac/family/removeFamilyMember")
+			if removeErr != nil {
+				return removeErr
+			}
+			removeBody, encodeErr := json.Marshal(targetMemberRecord)
+			targetMemberRecord = nil
+			if encodeErr != nil {
+				targetDSID = ""
+				return errors.New("cannot encode bound family removal request")
+			}
+			removeRequest, requestErr := newFamilyRequest(removeURL.String(), false)
+			if requestErr != nil {
+				targetDSID = ""
+				return requestErr
+			}
+			removeRequest.Method = http.MethodPost
+			removeRequest.Body = io.NopCloser(bytes.NewReader(removeBody))
+			removeRequest.ContentLength = int64(len(removeBody))
+			removeRequest.Header.Set("Content-Type", "application/json")
+			removeRequest.Header.Set("Accept", "application/json; charset=UTF-8")
+			removeRequest.Header.Set("X-APNS-Push-Token", strings.ToUpper(fmt.Sprintf("%x", hardware.Push.Token)))
+			removeRequest.Header.Set("X-Mme-Setup-FCE048DE-F34F-4FAF-A6DD-6C8AC9DF0C54", "true")
+			removeRequest.Header.Set("X-MMe-Client-Info", "<MacBookPro15,1> <Mac OS X;13.1.0;22C65> <webclient/edf0ea6503b1 (com.apple.systempreferences.AppleIDSettings/1)>")
+			if familyETag != "" {
+				removeRequest.Header.Set("If-Match", familyETag)
+			}
+			removeResponse, doErr := apiClient.Do(removeRequest)
+			removeRequestErr = doErr
+			for index := range removeBody {
+				removeBody[index] = 0
+			}
+			if doErr == nil {
+				removeData, readErr := io.ReadAll(io.LimitReader(removeResponse.Body, (2<<20)+1))
+				removeResponse.Body.Close()
+				if readErr != nil || len(removeData) > 2<<20 {
+					targetDSID = ""
+					return errors.New("family member removal response is invalid")
+				}
+				if removeResponse.StatusCode != http.StatusOK {
+					targetDSID = ""
+					if failed, decodeErr := decodeObject(removeData); decodeErr == nil {
+						return fmt.Errorf("family member removal returned HTTP %d response-keys=%s %s", removeResponse.StatusCode, strings.Join(sortedMapKeys(failed), ","), safeFamilyStatus(failed))
+					}
+					return fmt.Errorf("family member removal returned HTTP %d bytes=%d", removeResponse.StatusCode, len(removeData))
+				}
+				if len(bytes.TrimSpace(removeData)) > 0 {
+					if removed, decodeErr := decodeObject(removeData); decodeErr == nil {
+						removeDiagnostic = fmt.Sprintf("keys=%s %s", strings.Join(sortedMapKeys(removed), ","), safeFamilyStatus(removed))
+						if familyResponseError(removed) {
+							targetDSID = ""
+							return fmt.Errorf("Apple returned an application error for family member removal (%s)", strings.TrimSpace(removeDiagnostic))
+						}
+					}
+				}
+			}
+		}
+		targetDSID = ""
 		var verified map[string]any
 		confirmed := false
 		for attempt := 0; attempt < 4 && !confirmed; attempt++ {
@@ -1165,7 +1288,7 @@ func run() error {
 			if removeRequestErr != nil {
 				return fmt.Errorf("family member removal transport failed and current family still includes the target: %w", removeRequestErr)
 			}
-			return errors.New("family member removal was not confirmed by current organizer state")
+			return fmt.Errorf("family member removal was not confirmed by current organizer state (%s)", strings.TrimSpace(removeDiagnostic))
 		}
 		details = verified
 		members, _ = details["family-members"].([]any)
@@ -1173,6 +1296,156 @@ func run() error {
 		pending, _ = details["pending-members"].([]any)
 		organizers, children, me, selfOrganizer, selfMember = summarizeFamilyMembers(members)
 		fmt.Printf("bound pool member removal verified; members=%d purchase-sharing-enabled=false location-sharing-enabled=false\n", len(members))
+	}
+	if *disbandFamily {
+		if organizers != 1 || me != 1 || !selfOrganizer || !boolValue(details["is-member-of-family"]) {
+			return errors.New("family disband requires the current sole self organizer")
+		}
+		if children > 0 {
+			return errors.New("refusing to disband a family that still contains child accounts")
+		}
+		var disbandDiagnostic string
+		var disbandRequestErr error
+		disbandAccepted := false
+
+		// Primary path: Apple's macOS family-mac/v2 organizer leaveFamily endpoint
+		// (POST /setup/mac/family/leaveFamily) with current family ETag from mac getFamilyDetails.
+		macDetailsURL, macDetailsErr := appleEndpoint("https://setup.icloud.com/setup/mac/family/getFamilyDetails")
+		if macDetailsErr == nil {
+			if macDetailsReq, macReqErr := newFamilyRequest(macDetailsURL.String(), false); macReqErr == nil {
+				macDetailsReq.Method = http.MethodGet
+				macDetailsReq.Body = nil
+				macDetailsReq.Header.Set("Accept", "application/json; charset=UTF-8")
+				macDetailsReq.Header.Set("X-APNS-Push-Token", strings.ToUpper(fmt.Sprintf("%x", hardware.Push.Token)))
+				macDetailsReq.Header.Set("X-Mme-Setup-FCE048DE-F34F-4FAF-A6DD-6C8AC9DF0C54", "true")
+				macDetailsReq.Header.Set("X-MMe-Client-Info", "<MacBookPro15,1> <Mac OS X;13.1.0;22C65> <webclient/edf0ea6503b1 (com.apple.systempreferences.AppleIDSettings/1)>")
+				familyETag := ""
+				if macDetailsResp, macDoErr := apiClient.Do(macDetailsReq); macDoErr == nil {
+					if macDetailsData, macReadErr := readLimited(macDetailsResp); macReadErr == nil {
+						if macDetails, macDecodeErr := decodeObject(macDetailsData); macDecodeErr == nil && boolValue(macDetails["isMemberOfFamily"]) {
+							macFamily, _ := macDetails["family"].(map[string]any)
+							if rawETag, ok := macFamily["etag"]; ok && rawETag != nil {
+								if numericETag := numericIDValue(rawETag); numericETag != "" {
+									familyETag = numericETag
+								} else {
+									familyETag = strings.TrimSpace(fmt.Sprint(rawETag))
+								}
+							}
+							if familyETag == "" {
+								familyETag = strings.TrimSpace(macDetailsResp.Header.Get("ETag"))
+							}
+						}
+					}
+				}
+				if leaveURL, leaveErr := appleEndpoint("https://setup.icloud.com/setup/mac/family/leaveFamily"); leaveErr == nil {
+					if leaveReq, reqErr := newFamilyRequest(leaveURL.String(), false); reqErr == nil {
+						leaveReq.Method = http.MethodPost
+						leaveReq.Body = nil
+						leaveReq.Header.Set("Content-Type", "application/json")
+						leaveReq.Header.Set("Accept", "application/json; charset=UTF-8")
+						leaveReq.Header.Set("X-APNS-Push-Token", strings.ToUpper(fmt.Sprintf("%x", hardware.Push.Token)))
+						leaveReq.Header.Set("X-Mme-Setup-FCE048DE-F34F-4FAF-A6DD-6C8AC9DF0C54", "true")
+						leaveReq.Header.Set("X-MMe-Client-Info", "<MacBookPro15,1> <Mac OS X;13.1.0;22C65> <webclient/edf0ea6503b1 (com.apple.systempreferences.AppleIDSettings/1)>")
+						_ = familyETag
+						leaveResp, doErr := apiClient.Do(leaveReq)
+						disbandRequestErr = doErr
+						if doErr == nil {
+							leaveData, readErr := io.ReadAll(io.LimitReader(leaveResp.Body, (2<<20)+1))
+							leaveResp.Body.Close()
+							if readErr == nil && len(leaveData) <= 2<<20 {
+								if leaveResp.StatusCode == http.StatusOK {
+									if len(bytes.TrimSpace(leaveData)) == 0 {
+										disbandAccepted = true
+									} else if decoded, decodeErr := decodeObject(leaveData); decodeErr == nil {
+										disbandDiagnostic = fmt.Sprintf("leaveFamily HTTP=200 keys=%s %s", strings.Join(sortedMapKeys(decoded), ","), safeFamilyStatus(decoded))
+										if !familyResponseError(decoded) {
+											disbandAccepted = true
+										}
+									}
+								} else if failed, decodeErr := decodeObject(leaveData); decodeErr == nil {
+									disbandDiagnostic = fmt.Sprintf("leaveFamily HTTP=%d keys=%s %s", leaveResp.StatusCode, strings.Join(sortedMapKeys(failed), ","), safeFamilyStatus(failed))
+								} else {
+									disbandDiagnostic = fmt.Sprintf("leaveFamily HTTP=%d bytes=%d", leaveResp.StatusCode, len(leaveData))
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+
+		// Fallback path: URL bag deleteFamily (/setup/family/v2/ios/deleteFamily).
+		if !disbandAccepted {
+			if deleteURL, deleteErr := appleEndpoint(stringValue(urls["deleteFamily"])); deleteErr == nil {
+				emptyPlist, _ := plist.Marshal(map[string]any{}, plist.XMLFormat)
+				if deleteReq, reqErr := newFamilyRequest(deleteURL.String(), true); reqErr == nil {
+					deleteReq.Method = http.MethodPost
+					deleteReq.Body = io.NopCloser(bytes.NewReader(emptyPlist))
+					deleteReq.ContentLength = int64(len(emptyPlist))
+					deleteReq.Header.Set("Content-Type", "application/x-plist")
+					deleteReq.Header.Set("Accept", "application/json, text/plist, application/x-plist")
+					deleteResp, doErr := apiClient.Do(deleteReq)
+					disbandRequestErr = doErr
+					if doErr == nil {
+						deleteData, readErr := io.ReadAll(io.LimitReader(deleteResp.Body, (2<<20)+1))
+						deleteResp.Body.Close()
+						if readErr == nil && len(deleteData) <= 2<<20 {
+							if deleteResp.StatusCode == http.StatusOK {
+								if len(bytes.TrimSpace(deleteData)) == 0 {
+									disbandAccepted = true
+								} else if decoded, decodeErr := decodeObject(deleteData); decodeErr == nil {
+									disbandDiagnostic = strings.TrimSpace(disbandDiagnostic + " " + fmt.Sprintf("deleteFamily HTTP=200 keys=%s %s", strings.Join(sortedMapKeys(decoded), ","), safeFamilyStatus(decoded)))
+									statusVal, hasStatus := decoded["status"]
+									if !familyResponseError(decoded) && (!hasStatus || fmt.Sprint(statusVal) == "0") {
+										disbandAccepted = true
+									}
+								}
+							} else if failed, decodeErr := decodeObject(deleteData); decodeErr == nil {
+								disbandDiagnostic = strings.TrimSpace(disbandDiagnostic + " " + fmt.Sprintf("deleteFamily HTTP=%d keys=%s %s", deleteResp.StatusCode, strings.Join(sortedMapKeys(failed), ","), safeFamilyStatus(failed)))
+							} else {
+								disbandDiagnostic = strings.TrimSpace(disbandDiagnostic + " " + fmt.Sprintf("deleteFamily HTTP=%d bytes=%d", deleteResp.StatusCode, len(deleteData)))
+							}
+						}
+					}
+				}
+			}
+		}
+
+		var verified map[string]any
+		confirmed := false
+		for attempt := 0; attempt < 4 && !confirmed; attempt++ {
+			verifyCtx, verifyCancel := context.WithTimeout(context.Background(), 12*time.Second)
+			verifyRequest, verifyErr := newFamilyRequest(detailsURL.String(), true)
+			if verifyErr == nil {
+				verifyRequest = verifyRequest.Clone(verifyCtx)
+				if verifyResponse, doErr := apiClient.Do(verifyRequest); doErr == nil {
+					if verifyData, readErr := readLimited(verifyResponse); readErr == nil {
+						if value, decodeErr := decodeObject(verifyData); decodeErr == nil && !familyResponseError(value) {
+							verifiedMembers, _ := value["family-members"].([]any)
+							if !boolValue(value["is-member-of-family"]) && len(verifiedMembers) == 0 {
+								verified, confirmed = value, true
+							}
+						}
+					}
+				}
+			}
+			verifyCancel()
+			if !confirmed {
+				time.Sleep(500 * time.Millisecond)
+			}
+		}
+		if !confirmed {
+			if disbandRequestErr != nil {
+				return fmt.Errorf("family disband transport failed and family is still active: %w (%s)", disbandRequestErr, strings.TrimSpace(disbandDiagnostic))
+			}
+			return fmt.Errorf("family disband was not confirmed by current organizer state (%s)", strings.TrimSpace(disbandDiagnostic))
+		}
+		details = verified
+		members, _ = details["family-members"].([]any)
+		invites, _ = details["family-invitations"].([]any)
+		pending, _ = details["pending-members"].([]any)
+		organizers, children, me, selfOrganizer, selfMember = summarizeFamilyMembers(members)
+		fmt.Printf("family disband verified; members=%d is-member-of-family=%t\n", len(members), boolValue(details["is-member-of-family"]))
 	}
 	if *addPoolMemberDir != "" {
 		if organizers != 1 || me != 1 || !boolValue(details["is-member-of-family"]) {
@@ -1675,6 +1948,21 @@ func run() error {
 		fmt.Printf("shared iCloud+ member join verified; HTTP=%d participating=true available=true enabled=true\n", updateResponse.StatusCode)
 	}
 	if *safeJSON {
+		var memberHashes []string
+		if boolValue(details["is-member-of-family"]) {
+			seenHashes := map[string]bool{}
+			for _, raw := range members {
+				member, _ := raw.(map[string]any)
+				if id := familyMemberAppleID(member); id != "" {
+					h := accountBindingHash(id)
+					if !seenHashes[h] {
+						seenHashes[h] = true
+						memberHashes = append(memberHashes, h)
+					}
+				}
+			}
+			sort.Strings(memberHashes)
+		}
 		summary := safeFamilySummary{
 			Member:           boolValue(details["is-member-of-family"]),
 			Eligible:         eligible,
@@ -1686,6 +1974,7 @@ func run() error {
 			Invitations:      len(invites),
 			Pending:          len(pending),
 			Organizer:        selfOrganizer,
+			MemberHashes:     memberHashes,
 		}
 		if selfMember != nil {
 			summary.PurchaseSharingEnabled, summary.PurchaseSharingKnown = findFamilyBool(selfMember, func(key string) bool {
@@ -1722,7 +2011,7 @@ func run() error {
 		}
 		fmt.Println(safeFamilyStatusPrefix + string(encoded))
 	}
-	fmt.Printf("family details accepted; members=%d organizers=%d self=%d children=%d invitations=%d pending=%d; mutation-submitted=%t\n", len(members), organizers, me, children, len(invites), len(pending), *createFamily || *shareICloudStorage || *joinSharedStorage || *addPoolMemberDir != "" || *removePoolMemberDir != "" || *inviteAccountDir != "" || acceptedInvitation)
+	fmt.Printf("family details accepted; members=%d organizers=%d self=%d children=%d invitations=%d pending=%d; mutation-submitted=%t\n", len(members), organizers, me, children, len(invites), len(pending), *createFamily || *shareICloudStorage || *joinSharedStorage || *addPoolMemberDir != "" || *removePoolMemberDir != "" || *disbandFamily || *inviteAccountDir != "" || acceptedInvitation)
 	if *createFamily {
 		fmt.Println("family creation verified; organizer=self members=1 invitations=0")
 	}
@@ -1763,7 +2052,7 @@ func localFamilyVerificationCode(targetDir string) (string, error) {
 		return "", errors.New("target local APS identity is unavailable")
 	}
 	library, _ := filepath.Abs(".cache/openbubbles-store/rust_lib_bluebubbles.dll")
-	client, err := nativeadi.NewClient(nativeadi.Config{LibraryPath: library, ProfileDir: profile, Python: "python", Identifier: device.Identifier, Serial: device.SerialNumber, PushToken: hardware.Push.Token})
+	client, err := nativeadi.NewClient(nativeadi.Config{LibraryPath: library, ProfileDir: profile, Python: "python", Identifier: device.Identifier, Serial: device.SerialNumber, PushToken: hardware.Push.Token, Model: device.Model, BoardID: device.BoardID})
 	if err != nil {
 		return "", err
 	}
@@ -1883,6 +2172,27 @@ func findStringValue(value any, key string) string {
 	return ""
 }
 
+// Missing membership fields are an unknown response, not proof of no family.
+func validateFamilyDetails(details map[string]any) error {
+	if familyResponseError(details) {
+		return errors.New("Apple 家庭详情查询失败，已保留原家庭状态")
+	}
+	member, known := details["is-member-of-family"].(bool)
+	if !known {
+		return errors.New("Apple 未返回家庭成员资格，无法确认母号状态；请在 Apple 家庭共享设置核对后重新核验")
+	}
+	members, hasMembers := details["family-members"].([]any)
+	if member {
+		organizers, _, self, _, _ := summarizeFamilyMembers(members)
+		if !hasMembers || len(members) == 0 || organizers != 1 || self != 1 {
+			return errors.New("Apple 返回的家庭成员列表不完整，已保留原家庭状态")
+		}
+	} else if len(members) > 0 {
+		return errors.New("Apple 返回的家庭资格与成员列表不一致，已保留原家庭状态")
+	}
+	return nil
+}
+
 func familyResponseError(values map[string]any) bool {
 	for key, value := range values {
 		lowerKey := strings.ToLower(key)
@@ -1905,8 +2215,8 @@ func familyResponseError(values map[string]any) bool {
 }
 
 func safeFamilyStatus(values map[string]any) string {
-	parts := make([]string, 0, 2)
-	for _, key := range []string{"status", "status-message"} {
+	parts := make([]string, 0, 3)
+	for _, key := range []string{"status", "title", "status-message"} {
 		value, ok := values[key]
 		if !ok {
 			continue

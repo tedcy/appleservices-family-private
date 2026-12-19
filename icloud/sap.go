@@ -3,7 +3,9 @@ package icloud
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -16,6 +18,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Laky-64/appleservices/internal/sap"
@@ -264,6 +267,46 @@ func isVirtualInterface(name string, mac []byte) bool {
 	return false
 }
 
+// appleMacOUIs are globally-administered, unicast Apple Inc. IEEE MAC prefixes
+// used to derive a stable, per-account Mac Store network identity so accounts
+// never share the host PC's physical NIC MAC/GUID.
+var appleMacOUIs = [][3]byte{
+	{0x3c, 0x22, 0xfb}, {0xa4, 0x83, 0xe7}, {0xa8, 0x20, 0x66}, {0xf0, 0x18, 0x98},
+	{0x8c, 0x85, 0x90}, {0x14, 0x7d, 0xda}, {0xbc, 0xd0, 0x74}, {0xd0, 0x81, 0x7a},
+	{0x78, 0x4f, 0x43}, {0x98, 0x01, 0xa7}, {0x60, 0xf8, 0x1d}, {0x38, 0xf9, 0xd3},
+	{0xc8, 0x2a, 0x14}, {0x00, 0xcd, 0xfe}, {0x28, 0xcf, 0xe9}, {0x40, 0x6c, 0x8f},
+}
+
+// DeriveAccountStoreHardware deterministically derives an isolated, unicast
+// Apple Mac 6-byte hardware MAC address and 12-hex-char Store GUID from an
+// account's persisted device.json identity.
+func DeriveAccountStoreHardware(identifier []byte, serial string) (string, []byte, error) {
+	if len(identifier) != 16 || bytes.Equal(identifier, make([]byte, 16)) {
+		return "", nil, &StorageError{Stage: "purchase-store-device-identity"}
+	}
+	h := sha256.New()
+	h.Write([]byte("appleservices-store-mac-v1\x00"))
+	h.Write(identifier)
+	h.Write([]byte{0})
+	h.Write([]byte(strings.TrimSpace(serial)))
+	sum := h.Sum(nil)
+
+	oui := appleMacOUIs[int(sum[0])%len(appleMacOUIs)]
+	mac := []byte{oui[0], oui[1], oui[2], sum[1], sum[2], sum[3]}
+	if mac[3] == 0 && mac[4] == 0 && mac[5] == 0 {
+		mac[5] = 1
+	}
+	return validateStoreHardware(mac)
+}
+
+func validateStoreHardware(hardware []byte) (string, []byte, error) {
+	if len(hardware) != 6 || bytes.Equal(hardware, make([]byte, 6)) || hardware[0]&1 != 0 || isVirtualInterface("", hardware) {
+		return "", nil, &StorageError{Stage: "purchase-store-device-identity"}
+	}
+	mac := append([]byte(nil), hardware...)
+	return strings.ToUpper(hex.EncodeToString(mac)), mac, nil
+}
+
 // storeHardwareIdentity returns the stable physical interface address used as
 // both the Store GUID and SAP hardware ID. Interface order is not stable, so
 // candidates are sorted before selection.
@@ -339,9 +382,9 @@ func validStoreRedirect(base, location string) (string, error) {
 	return dest.String(), nil
 }
 
-// authenticateStoreWithSAP performs the signed native Store login and keeps
-// the resulting MZFinance cookies in the caller's jar. It signs only the
-// plist request body; credentials never enter logs or error strings.
+// authenticateStoreWithSAP prepares SAP for the legacy entry point and keeps
+// its cookies in the caller's jar. The selected native compatibility profile
+// may omit the signature; the matched-bag entry point always signs its body.
 func authenticateStoreWithSAP(ctx context.Context, client *http.Client, appleID, password, code string, headers map[string]string) (*storeSession, error) {
 	guid, hardware, err := storeHardwareIdentity()
 	if err != nil {
@@ -351,7 +394,7 @@ func authenticateStoreWithSAP(ctx context.Context, client *http.Client, appleID,
 	if err != nil {
 		return nil, &StorageError{Stage: "purchase-store-bag"}
 	}
-	signer, err := sap.NewSigner(ctx, sap.Config{SetupURL: bag.SetupURL, CertificateURL: bag.CertificateURL, Version: bag.Version, HardwareID: hardware})
+	signer, err := sap.NewSigner(ctx, sap.Config{Client: client, SetupURL: bag.SetupURL, CertificateURL: bag.CertificateURL, Version: bag.Version, HardwareID: hardware})
 	if err != nil {
 		return nil, &StorageError{Stage: "purchase-store-sap"}
 	}
@@ -374,15 +417,41 @@ type StoreAuthenticationInfo struct {
 	Ready bool `json:"ready"`
 }
 
-// StoreCommerceSession keeps Store credentials and cookies together, only in
-// memory. Its private fields are never included in API responses.
+// StoreCommerceSession keeps Store credentials and cookies together. Private
+// fields never enter API responses; checkpoints require OS-protected storage.
 type StoreCommerceSession struct {
-	client   *http.Client
-	identity *storeSession
+	giftMu              sync.Mutex
+	gift                *giftCardState
+	client              *http.Client
+	identity            *storeSession
+	commerceUserAgent   string
+	frameworkState      []byte
+	frameworkDSID       string
+	frameworkEmail      string
+	frameworkGUID       string
+	frameworkCheckpoint []byte // credentials; exported only to an encrypted local store
+	tokenRejected       bool
 }
 
 func (s *StoreCommerceSession) MatchesAccount(dsid string) bool {
-	return s != nil && s.client != nil && s.identity != nil && dsid != "" && s.identity.DSID == dsid && s.identity.PasswordToken != ""
+	return s != nil && !s.tokenRejected && s.client != nil && s.identity != nil && dsid != "" && s.identity.DSID == dsid && s.identity.PasswordToken != ""
+}
+
+// NeedsReauthentication distinguishes Apple-rejected commerce credentials from
+// an absent session. A saved copy of the rejected token must not be restored.
+func (s *StoreCommerceSession) NeedsReauthentication() bool {
+	return s != nil && s.tokenRejected
+}
+
+func (s *StoreCommerceSession) invalidateCommerceSession() {
+	if s == nil {
+		return
+	}
+	s.identity = nil
+	s.tokenRejected = true
+	clear(s.frameworkCheckpoint)
+	s.frameworkCheckpoint = nil
+	// Keep only the same-account framework machine state for a fresh login.
 }
 
 // storeProxyTransport returns a transport that routes store traffic through
@@ -470,7 +539,7 @@ func authenticateStoreForHardwareMode(ctx context.Context, appleID, password, co
 	}
 	var signer sap.ActionSigner
 	if nativeSignature {
-		signer, err = sap.NewSigner(ctx, sap.Config{SetupURL: bag.SetupURL, CertificateURL: bag.CertificateURL, Version: bag.Version, HardwareID: hardware})
+		signer, err = sap.NewSigner(ctx, sap.Config{Client: client, SetupURL: bag.SetupURL, CertificateURL: bag.CertificateURL, Version: bag.Version, HardwareID: hardware})
 		if err != nil {
 			client.CloseIdleConnections()
 			return nil, &StorageError{Stage: "purchase-store-sap"}
@@ -538,13 +607,8 @@ func decodeStoreLogin(body []byte, status int, header http.Header) (*storeSessio
 	return &storeSession{DSID: result.DSID, PasswordToken: result.PasswordToken, StoreFront: header.Get("X-Set-Apple-Store-Front"), Pod: strings.TrimSpace(header.Get("pod"))}, nil
 }
 
-// storeAuthAttempts bounds how many times a store login is sent before giving
-// up. The edge in front of the authentication endpoint answers a request it
-// cannot route with a bare 204, a 301 to an HTML body, a 403, a 404 or a 5xx —
-// all with no usable payload. Those are the same statuses a working App Store
-// client treats as transient and retries, and the share of requests that reach
-// the application is small and varies widely, so one attempt almost always
-// loses the draw.
+// storeAuthAttempts bounds the legacy entry point's routing retries. A generic
+// HTTP response does not establish why authentication failed.
 const storeAuthAttempts = 12
 
 // storeAuthRetryDelay and storeAuthRetryCap pace the retries. The edge's
@@ -555,35 +619,15 @@ const (
 	storeAuthRetryCap   = 2 * time.Second
 )
 
-// retryableStoreAuthStatus reports whether a status means the request never
-// reached the application. Only a 200 carries an application answer; every
-// other status is routing noise that says nothing about the credentials.
+// retryableStoreAuthStatus identifies candidate transient responses. Callers
+// must honor server backoff before retrying; these statuses do not prove that
+// the server never processed the request.
 func retryableStoreAuthStatus(status int) bool {
 	switch status {
-	case http.StatusNoContent, http.StatusForbidden, http.StatusNotFound, http.StatusTooManyRequests:
+	case http.StatusNoContent, http.StatusForbidden, http.StatusNotFound:
 		return true
 	}
 	return status/100 == 5
-}
-
-// storeAuthRetryAfter honors an explicit Retry-After when Apple sends one.
-func storeAuthRetryAfter(header http.Header, now time.Time) time.Duration {
-	value := strings.TrimSpace(header.Get("Retry-After"))
-	if value == "" {
-		return 0
-	}
-	if seconds, err := strconv.ParseUint(value, 10, 32); err == nil {
-		if seconds > uint64(storeAuthRetryCap/time.Second) {
-			return 0
-		}
-		return time.Duration(seconds) * time.Second
-	}
-	if date, err := http.ParseTime(value); err == nil {
-		if wait := date.Sub(now); wait > 0 && wait <= storeAuthRetryCap {
-			return wait
-		}
-	}
-	return 0
 }
 
 func authenticateSignedStore(ctx context.Context, client *http.Client, endpoint, appleID, password, code, guid string, headers map[string]string, signer sap.ActionSigner) (*storeSession, error) {
@@ -598,12 +642,11 @@ func authenticateSignedStoreConfigured(ctx context.Context, client *http.Client,
 	if code != "" && (len(code) != 6 || strings.IndexFunc(code, func(r rune) bool { return r < '0' || r > '9' }) != -1) {
 		return nil, &StorageError{Stage: "purchase-store-code"}
 	}
-	// The native /auth/v1/native/fast/ endpoint mints the store session from
-	// the plist body itself; the SAP action signature belongs to the legacy
-	// MZFinance authenticate endpoint only.
-	modernAuth := isModernStoreAuthEndpoint(endpoint)
+	// Preserve the explicitly selected historical profile, but re-evaluate it
+	// after every validated redirect so a legacy destination is always signed.
 	routeRetries := 0
 	for attempt, redirects := 1, 0; ; {
+		modernAuth := isModernStoreAuthEndpoint(endpoint)
 		body, err := plistLoginAttemptBody(appleID, password+code, guid, attempt)
 		if err != nil {
 			return nil, &StorageError{Stage: "purchase-store-sap"}
@@ -624,9 +667,8 @@ func authenticateSignedStoreConfigured(ctx context.Context, client *http.Client,
 			return nil, &StorageError{Stage: "purchase-store-authentication"}
 		}
 		if modernAuth {
-			// The native endpoint takes the identity from the plist body and
-			// the Configurator agent alone; the legacy anisette, accept and
-			// signature headers belong to the MZFinance flow.
+			// Keep the historical native profile only when explicitly selected.
+			// This is not evidence that current Apple endpoints omit SAP.
 			req.Header.Set("User-Agent", storeNativeUserAgent)
 			req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 		} else {
@@ -673,10 +715,16 @@ func authenticateSignedStoreConfigured(ctx context.Context, client *http.Client,
 				return nil, &StorageError{Stage: "purchase-store-private-diagnostic"}
 			}
 		}
+		if status == http.StatusTooManyRequests {
+			return nil, &StorageError{Stage: "purchase-store-rate-limited", HTTPStatus: status}
+		}
+		if status != http.StatusOK && strings.TrimSpace(resp.Header.Get("Retry-After")) != "" {
+			return nil, &StorageError{Stage: "purchase-store-backoff", HTTPStatus: status}
+		}
 		if status >= 300 && status < 400 {
-			// A bare redirect has no navigation to follow. In the explicitly
-			// bounded account-Mac mode, retry authentication routing only.
-			if strings.TrimSpace(location) == "" && retryLimit <= 3 && routeRetries < retryLimit {
+			// A bare 301/302 has no destination. Apply the same bounded routing
+			// budget to both the regular and hardware-specific entry points.
+			if (status == 301 || status == 302) && strings.TrimSpace(location) == "" && routeRetries < retryLimit {
 				routeRetries++
 				select {
 				case <-ctx.Done():
@@ -696,17 +744,13 @@ func authenticateSignedStoreConfigured(ctx context.Context, client *http.Client,
 			continue
 		}
 		if status == http.StatusNoContent || status < 200 || status >= 300 {
-			// A retryable status means the request never reached the
-			// application, so it is resent unchanged rather than reported as a
-			// credential failure.
+			// Retry candidate transient responses within the caller's budget.
+			// Without an application response, the failure cause is unknown.
 			if status != http.StatusTooManyRequests && retryableStoreAuthStatus(status) && routeRetries < retryLimit {
 				routeRetries++
 				delay := storeAuthRetryDelay << min(routeRetries-1, 3)
 				if delay > storeAuthRetryCap {
 					delay = storeAuthRetryCap
-				}
-				if requested := storeAuthRetryAfter(resp.Header, time.Now()); requested > 0 {
-					delay = requested
 				}
 				select {
 				case <-ctx.Done():

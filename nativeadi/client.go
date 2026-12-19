@@ -70,6 +70,10 @@ type Config struct {
 	Identifier  []byte
 	Serial      string
 	PushToken   []byte
+	// Model and BoardID describe the account's own Mac identity. When empty,
+	// the helper keeps its previous default model for profiles it creates.
+	Model   string
+	BoardID string
 }
 
 type reply struct {
@@ -174,7 +178,7 @@ func (c *Client) Start(ctx context.Context) error {
 	if err := build.Run(); err != nil {
 		return errors.New("nativeadi: transport isolation shim build failed")
 	}
-	command := exec.Command(c.config.Python, "-u", filepath.Join(directory, "helper.py"))
+	command := nativeHelperCommand(c.config.Python, filepath.Join(directory, "helper.py"))
 	backgroundexec.Configure(command)
 	// The helper needs no account secrets, including through inherited env vars.
 	command.Env = bridgeEnvironment()
@@ -216,6 +220,14 @@ func (c *Client) Start(ctx context.Context) error {
 	init := map[string]any{"library": c.config.LibraryPath, "fence": fence, "profile": c.config.ProfileDir,
 		"identifier": c.config.Identifier, "serial": c.config.Serial, "push_token": c.config.PushToken,
 		"mac_address": SyntheticMACAddress(c.config.Identifier)}
+	// Only identities created before per-account Mac models lack these; the
+	// helper then keeps its previous default model, matching those accounts.
+	if c.config.Model != "" {
+		init["model"] = c.config.Model
+	}
+	if c.config.BoardID != "" {
+		init["board_id"] = c.config.BoardID
+	}
 	if err := json.NewEncoder(input).Encode(init); err != nil {
 		c.Close()
 		return errors.New("nativeadi: bridge initialization failed")
@@ -229,6 +241,12 @@ func (c *Client) Start(ctx context.Context) error {
 		return err
 	}
 	return nil
+}
+
+// Go's JSON pipe is UTF-8, independent of the Windows console code page.
+// Without explicit UTF-8 mode Python can corrupt non-ASCII library/profile paths.
+func nativeHelperCommand(python, helper string) *exec.Cmd {
+	return exec.Command(python, "-X", "utf8", "-u", helper)
 }
 
 func (c *Client) receive(ctx context.Context, id uint64) (reply, error) {

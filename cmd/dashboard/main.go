@@ -17,6 +17,9 @@ func main() {
 	python := flag.String("python", "python", "64-bit Python executable")
 	macPushSetup := flag.String("mac-push-setup", "./tools/mac-push-check.py", "account-isolated Mac APS bootstrap")
 	port := flag.Int("port", 18741, "loopback dashboard port")
+	resumeAccounts := flag.Bool("resume-accounts", true, "start saved accounts that have no running worker on dashboard startup")
+	autoApproveRequests := flag.Bool("auto-approve-requests", true, "automatically approve incoming Apple sign-in and account unlock requests")
+	refreshEvery := flag.Duration("refresh-every", dashboard.DefaultRefreshEvery, "interval between background account session renewals")
 	flag.Parse()
 	absDir, _ := filepath.Abs(*dir)
 	absWorker, _ := filepath.Abs(*worker)
@@ -24,7 +27,7 @@ func main() {
 	absMacPushSetup, _ := filepath.Abs(*macPushSetup)
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer cancel()
-	server, err := dashboard.New(dashboard.Config{Dir: absDir, Worker: absWorker, Library: absLibrary, Python: *python, MacPushSetup: absMacPushSetup, Port: *port})
+	server, err := dashboard.New(dashboard.Config{Dir: absDir, Worker: absWorker, Library: absLibrary, Python: *python, MacPushSetup: absMacPushSetup, Port: *port, AutoApproveRequests: *autoApproveRequests, RefreshEvery: *refreshEvery})
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
@@ -32,7 +35,7 @@ func main() {
 	appleID, password := os.Getenv("APPLESERVICES_APPLEID"), os.Getenv("APPLESERVICES_PASSWORD")
 	os.Unsetenv("APPLESERVICES_APPLEID")
 	os.Unsetenv("APPLESERVICES_PASSWORD")
-	server.Bootstrap(ctx, appleID, password)
+	server.Bootstrap(ctx, appleID, password, *resumeAccounts)
 	fmt.Println("Local dashboard:", server.URL())
 	if err := server.Serve(ctx); err != nil {
 		fmt.Fprintln(os.Stderr, "Dashboard stopped")

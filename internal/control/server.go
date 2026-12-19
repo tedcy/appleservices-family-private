@@ -18,6 +18,8 @@ import (
 	"time"
 
 	"github.com/Laky-64/appleservices/icloud"
+	"github.com/Laky-64/appleservices/internal/apppassword"
+	"github.com/Laky-64/appleservices/internal/hmesync"
 )
 
 type Record struct {
@@ -39,20 +41,28 @@ type Pending struct {
 	ReceivedAt time.Time `json:"received_at"`
 }
 type View struct {
-	Status       json.RawMessage `json:"status"`
-	Devices      []Device        `json:"devices"`
-	Pending      *Pending        `json:"pending"`
-	CodeReady    bool            `json:"code_ready"`
-	Capabilities []string        `json:"capabilities,omitempty"`
+	StoreSessionReady bool            `json:"store_session_ready"`
+	Status            json.RawMessage `json:"status"`
+	Devices           []Device        `json:"devices"`
+	Pending           *Pending        `json:"pending"`
+	CodeReady         bool            `json:"code_ready"`
+	Capabilities      []string        `json:"capabilities,omitempty"`
 }
 type Action struct {
-	Action    string `json:"action"`
-	Code      string `json:"code,omitempty"`
-	RequestID string `json:"request_id,omitempty"`
-	Label     string `json:"label,omitempty"`
-	Note      string `json:"note,omitempty"`
+	SecurityBirthday string                          `json:"security_birthday,omitempty"`
+	SecurityAnswers  []icloud.SecurityQuestionAnswer `json:"security_answers,omitempty"`
+	Action           string                          `json:"action"`
+	Code             string                          `json:"code,omitempty"`
+	RequestID        string                          `json:"request_id,omitempty"`
+	Label            string                          `json:"label,omitempty"`
+	Note             string                          `json:"note,omitempty"`
 }
 type Result struct {
+	ServerLogin         *hmesync.LoginResult            `json:"server_login,omitempty"`
+	AppPassword         *apppassword.Status             `json:"app_password,omitempty"`
+	AccountID           string                          `json:"account_id,omitempty"`
+	GiftCard            *icloud.GiftCardInfo            `json:"gift_card,omitempty"`
+	StoreOnboarding     *icloud.StoreOnboardingInfo     `json:"store_onboarding,omitempty"`
 	OK                  bool                            `json:"ok"`
 	Message             string                          `json:"message,omitempty"`
 	Code                string                          `json:"code,omitempty"`
@@ -98,9 +108,10 @@ type FamilyInfo struct {
 	Children               int    `json:"children"`
 	Invitations            int    `json:"invitations"`
 	Pending                int    `json:"pending"`
-	Organizer              bool   `json:"organizer"`
-	OrganizerAccount       string `json:"organizer_account,omitempty"`
-	OrganizerName          string `json:"organizer_name,omitempty"`
+	Organizer              bool     `json:"organizer"`
+	OrganizerAccount       string   `json:"organizer_account,omitempty"`
+	OrganizerName          string   `json:"organizer_name,omitempty"`
+	MemberHashes           []string `json:"member_hashes,omitempty"`
 	StorageKnown           bool   `json:"storage_known"`
 	StorageParticipating   bool   `json:"storage_participating"`
 	StorageAvailable       bool   `json:"storage_available"`
@@ -117,15 +128,16 @@ type Command struct {
 	Reply   chan Result
 }
 type Server struct {
-	Record   Record
-	Commands chan Command
-	dir      string
-	listener net.Listener
-	http     *http.Server
-	mu       sync.Mutex
-	devices  []Device
-	pending  *Pending
-	ready    bool
+	Record     Record
+	Commands   chan Command
+	dir        string
+	listener   net.Listener
+	http       *http.Server
+	mu         sync.Mutex
+	devices    []Device
+	pending    *Pending
+	ready      bool
+	storeReady bool
 }
 
 func New(dir string) (*Server, error) {
@@ -153,7 +165,13 @@ func New(dir string) (*Server, error) {
 	return s, nil
 }
 func (s *Server) Close() {
-	s.http.Close()
+	// The last command may be reporting an account restriction that stops the
+	// worker. Let its response flush before closing outstanding connections.
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if err := s.http.Shutdown(ctx); err != nil {
+		s.http.Close()
+	}
 	path := filepath.Join(s.dir, "control.json")
 	var record Record
 	data, _ := os.ReadFile(path)
@@ -161,9 +179,10 @@ func (s *Server) Close() {
 		os.Remove(path)
 	}
 }
-func (s *Server) SetDevices(devices []Device) { s.mu.Lock(); s.devices = devices; s.mu.Unlock() }
-func (s *Server) SetPending(pending *Pending) { s.mu.Lock(); s.pending = pending; s.mu.Unlock() }
-func (s *Server) SetReady(ready bool)         { s.mu.Lock(); s.ready = ready; s.mu.Unlock() }
+func (s *Server) SetDevices(devices []Device)     { s.mu.Lock(); s.devices = devices; s.mu.Unlock() }
+func (s *Server) SetPending(pending *Pending)     { s.mu.Lock(); s.pending = pending; s.mu.Unlock() }
+func (s *Server) SetReady(ready bool)             { s.mu.Lock(); s.ready = ready; s.mu.Unlock() }
+func (s *Server) SetStoreSessionReady(ready bool) { s.mu.Lock(); s.storeReady = ready; s.mu.Unlock() }
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
@@ -182,7 +201,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		s.mu.Lock()
-		view := View{Status: data, Devices: s.devices, Pending: s.pending, CodeReady: s.ready, Capabilities: []string{"hide-my-email"}}
+		view := View{Status: data, Devices: s.devices, Pending: s.pending, CodeReady: s.ready, StoreSessionReady: s.storeReady, Capabilities: []string{"hide-my-email", "store-session-status", "storage-purchase-prepare", "gift-card"}}
 		s.mu.Unlock()
 		json.NewEncoder(w).Encode(view)
 		return
@@ -200,15 +219,16 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	switch action.Action {
-	case "code", "devices", "refresh", "validate-account", "allow", "deny", "submit-sms", "resend-sms", "submit-account-code", "storage-info", "storage-plan", "storage-authenticate", "storage-skill-auth-local", "storage-skill-auth-file", "storage-skill-purchase-us", "storage-preview", "storage-purchase", "storage-probe", "storage-buy", "family-info", "family-add-self", "family-join-storage", "hme-list", "hme-accept-terms", "hme-generate", "hme-reserve", "hme-forward", "hme-reachable-start", "hme-reachable-verify", "hme-update", "hme-deactivate", "hme-reactivate", "hme-delete", "submit-pairing":
+	case "mail-check", "mail-ensure", "security-save", "security-clear", "security-resume", "itunes-check-us", "itunes-onboard-us", "proxy-reload":
+	case "hme-server-web-recover", "hme-server-login-device", "hme-server-login", "hme-server-sync", "app-password-ensure", "app-password-save", "app-password-rotate", "gift-prepare", "gift-redeem", "code", "devices", "refresh", "validate-account", "allow", "deny", "submit-sms", "resend-sms", "submit-account-code", "storage-info", "storage-plan", "storage-authenticate", "storage-skill-auth-local", "storage-purchase-prepare-us", "storage-skill-auth-file", "storage-skill-purchase-us", "storage-preview", "storage-purchase", "storage-probe", "storage-buy", "family-info", "family-add-self", "family-join-storage", "hme-list", "hme-accept-terms", "hme-generate", "hme-reserve", "hme-forward", "hme-reachable-start", "hme-reachable-verify", "hme-update", "hme-deactivate", "hme-reactivate", "hme-delete", "submit-pairing":
 	default:
 		http.Error(w, `{"message":"unknown action"}`, 400)
 		return
 	}
 	timeout := 90 * time.Second
-	if action.Action == "storage-skill-auth-file" {
+	if action.Action == "hme-server-web-recover" || action.Action == "hme-server-login-device" || action.Action == "hme-server-login" || action.Action == "hme-server-sync" || strings.HasPrefix(action.Action, "app-password-") || action.Action == "gift-prepare" || action.Action == "gift-redeem" || action.Action == "itunes-check-us" || action.Action == "itunes-onboard-us" || action.Action == "storage-skill-auth-file" || action.Action == "storage-skill-auth-local" || action.Action == "storage-purchase-prepare-us" {
 		timeout = 3 * time.Minute
-	} else if action.Action == "family-add-self" || strings.HasPrefix(action.Action, "hme-") {
+	} else if action.Action == "family-add-self" || strings.HasPrefix(action.Action, "hme-") || strings.HasPrefix(action.Action, "mail-") {
 		timeout = 2 * time.Minute
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), timeout)

@@ -3,11 +3,10 @@ package icloud
 import (
 	"bytes"
 	"context"
-	"crypto/pbkdf2"
-	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"math/big"
 	"net/http"
@@ -19,12 +18,14 @@ import (
 	"time"
 
 	"github.com/Laky-64/appleservices/gsa"
+	"github.com/Laky-64/appleservices/internal/netdiag"
 	"github.com/Laky-64/appleservices/internal/srp"
 )
 
 var ErrAccountManagementAuthenticationRequired = errors.New("Apple Account management authentication required")
 
 type AppleAccountClient struct {
+	questions     SecurityQuestionsProvider
 	appleID       string
 	sessionPath   string
 	http          *http.Client
@@ -36,6 +37,10 @@ type AppleAccountClient struct {
 	pendingVerify json.RawMessage
 	lastStage     string
 	lastHTTP      int
+}
+
+func (c *AppleAccountClient) SetSecurityQuestionsProvider(provider SecurityQuestionsProvider) {
+	c.questions = provider
 }
 
 type savedAppleAccountSession struct {
@@ -146,10 +151,16 @@ func (c *AppleAccountClient) ensurePortalSession(ctx context.Context) error {
 	if c.apiBase == "" || c.apiKey == "" {
 		return ErrAccountManagementAuthenticationRequired
 	}
-	if _, _, err := c.portalRequest(ctx, http.MethodGet, "/account/manage", nil, true); err != nil {
+	_, status, err := c.portalRequest(ctx, http.MethodGet, "/account/manage", nil, true)
+	if status == http.StatusUnauthorized || status == 419 {
 		return ErrAccountManagementAuthenticationRequired
 	}
-	return nil
+	if err != nil {
+		// A connectivity failure or access denial must not trigger a new
+		// password login. Never expose the URL or the response body.
+		return errors.New("Apple Account session check failed")
+	}
+	return ctx.Err()
 }
 
 // Resume verifies that a saved account-management session is still accepted.
@@ -184,7 +195,10 @@ func (c *AppleAccountClient) authHeaders(state *hmeAuthState) http.Header {
 	h.Set("X-Apple-Locale", "zh_CN")
 	h.Set("X-Apple-Offer-Security-Upgrade", "1")
 	h.Set("X-Apple-Privacy-Consent", "true")
-	h.Set("X-Apple-I-FD-Client-Info", hmeFDClientInfo())
+	if state.fdClientInfo == "" {
+		state.fdClientInfo = hmeFDClientInfo()
+	}
+	h.Set("X-Apple-I-FD-Client-Info", state.fdClientInfo)
 	h.Set("X-Requested-With", "XMLHttpRequest")
 	h.Set("Content-Type", "application/json")
 	h.Set("Accept", "application/json")
@@ -223,10 +237,28 @@ func (c *AppleAccountClient) authRequest(ctx context.Context, state *hmeAuthStat
 	return response, data, nil
 }
 
+func (c *AppleAccountClient) preAuthRequest(ctx context.Context, state *hmeAuthState, method, endpoint string, body []byte, headers http.Header) (*http.Response, []byte, error) {
+	response, data, err := c.authRequest(ctx, state, method, endpoint, body, headers)
+	if !isRetryablePreAuthTransportError(ctx, response, err) {
+		return response, data, err
+	}
+	closeIdleHTTPConnections(c.http)
+	if waitErr := waitPreAuthRetry(ctx); waitErr != nil {
+		return nil, nil, waitErr
+	}
+	return c.authRequest(ctx, state, method, endpoint, body, headers)
+}
+
 func (c *AppleAccountClient) Authenticate(ctx context.Context, password string, codeProvider func(context.Context) (string, error)) error {
 	if password == "" {
 		return ErrAccountManagementAuthenticationRequired
 	}
+	jar, _ := cookiejar.New(nil)
+	c.jar = jar
+	if c.http != nil {
+		c.http.Jar = jar
+	}
+	c.apiBase, c.apiKey, c.portalSCNT = "", "", ""
 	c.lastStage, c.lastHTTP = "bootstrap", 0
 	bootstrapRequest, _ := http.NewRequestWithContext(ctx, http.MethodGet, "https://appleid.apple.com/bootstrap/portal", nil)
 	bootstrapRequest.Header.Set("Accept", "application/json")
@@ -250,22 +282,31 @@ func (c *AppleAccountClient) Authenticate(ctx context.Context, password string, 
 	startHeaders.Set("Accept", "*/*")
 	startHeaders.Set("User-Agent", hmeWebUserAgent)
 	c.lastStage = "authorize"
-	response, _, err := c.authRequest(ctx, state, http.MethodGet, authBase+"/authorize/signin?"+query.Encode(), nil, startHeaders)
-	if err != nil || response.StatusCode < 200 || response.StatusCode >= 300 {
+	response, _, err := c.preAuthRequest(ctx, state, http.MethodGet, authBase+"/authorize/signin?"+query.Encode(), nil, startHeaders)
+	if err != nil {
+		return fmt.Errorf("Apple Account authentication could not be initialized (%s)", netdiag.Kind(err))
+	}
+	if response.StatusCode < 200 || response.StatusCode >= 300 {
 		return errors.New("Apple Account authentication could not be initialized")
 	}
 	federateBody, _ := json.Marshal(map[string]any{"accountName": c.appleID, "rememberMe": false})
 	c.lastStage = "federate"
-	response, _, err = c.authRequest(ctx, state, http.MethodPost, authBase+"/federate?isRememberMeEnabled=false", federateBody, c.authHeaders(state))
-	if err != nil || response.StatusCode < 200 || response.StatusCode >= 300 {
+	response, _, err = c.preAuthRequest(ctx, state, http.MethodPost, authBase+"/federate?isRememberMeEnabled=false", federateBody, c.authHeaders(state))
+	if err != nil {
+		return fmt.Errorf("Apple Account federation failed (%s)", netdiag.Kind(err))
+	}
+	if response.StatusCode < 200 || response.StatusCode >= 300 {
 		return errors.New("Apple Account federation failed")
 	}
 	params := srp.NewParams()
 	srpClient := srp.NewClient(params, c.appleID)
 	initBody, _ := json.Marshal(map[string]any{"a": base64.StdEncoding.EncodeToString(srpClient.PublicA().Bytes()), "accountName": c.appleID, "protocols": []string{"s2k", "s2k_fo"}})
 	c.lastStage = "srp-init"
-	response, initData, err := c.authRequest(ctx, state, http.MethodPost, authBase+"/signin/init", initBody, c.authHeaders(state))
-	if err != nil || response.StatusCode < 200 || response.StatusCode >= 300 {
+	response, initData, err := c.preAuthRequest(ctx, state, http.MethodPost, authBase+"/signin/init", initBody, c.authHeaders(state))
+	if err != nil {
+		return fmt.Errorf("Apple Account SRP challenge failed (%s)", netdiag.Kind(err))
+	}
+	if response.StatusCode < 200 || response.StatusCode >= 300 {
 		return errors.New("Apple Account SRP challenge failed")
 	}
 	var challenge struct {
@@ -281,8 +322,7 @@ func (c *AppleAccountClient) Authenticate(ctx context.Context, password string, 
 	if saltErr != nil || bErr != nil {
 		return errors.New("Apple Account SRP challenge encoding was invalid")
 	}
-	passwordHash := sha256.Sum256([]byte(password))
-	passwordKey, keyErr := pbkdf2.Key(sha256.New, string(passwordHash[:]), salt, challenge.Iteration, 32)
+	passwordKey, keyErr := deriveWebPasswordKey(password, challenge.Protocol, salt, challenge.Iteration)
 	if keyErr != nil {
 		return keyErr
 	}
@@ -297,11 +337,15 @@ func (c *AppleAccountClient) Authenticate(ctx context.Context, password string, 
 	}
 	completeBody, _ := json.Marshal(map[string]any{"accountName": c.appleID, "rememberMe": false, "trustTokens": []string{}, "m1": base64.StdEncoding.EncodeToString(m1), "c": state.srpSession, "m2": base64.StdEncoding.EncodeToString(m2)})
 	c.lastStage = "srp-complete"
-	response, _, err = c.authRequest(ctx, state, http.MethodPost, authBase+"/signin/complete?isRememberMeEnabled=false", completeBody, c.authHeaders(state))
+	response, completeData, err := c.authRequest(ctx, state, http.MethodPost, authBase+"/signin/complete?isRememberMeEnabled=false", completeBody, c.authHeaders(state))
 	if err != nil {
 		return err
 	}
-	if response.StatusCode == http.StatusConflict {
+	if securityQuestionChallenge(response.StatusCode, completeData) {
+		if err := answerSecurityQuestions(ctx, authBase, state, c.authRequest, c.authHeaders, c.questions); err != nil {
+			return err
+		}
+	} else if response.StatusCode == http.StatusConflict {
 		if codeProvider == nil {
 			return ErrAccountManagementAuthenticationRequired
 		}
@@ -316,6 +360,9 @@ func (c *AppleAccountClient) Authenticate(ctx context.Context, password string, 
 		if codeErr != nil || len(strings.TrimSpace(code)) != 6 {
 			return errors.New("local trusted-device code generation failed")
 		}
+		// Waiting for a fresh 30-second TOTP window can outlive a rotating
+		// proxy's keep-alive tunnel; dial a fresh connection for the code POST.
+		closeIdleHTTPConnections(c.http)
 		verifyBody, _ := json.Marshal(map[string]any{"securityCode": map[string]string{"code": strings.TrimSpace(code)}})
 		c.lastStage = "trusted-code"
 		response, verifyData, err := c.authRequest(ctx, state, http.MethodPost, authBase+"/verify/trusteddevice/securitycode", verifyBody, c.authHeaders(state))
@@ -330,9 +377,12 @@ func (c *AppleAccountClient) Authenticate(ctx context.Context, password string, 
 		return errors.New("Apple Account credentials were rejected")
 	}
 	c.lastStage = "trust-session"
-	response, _, err = c.authRequest(ctx, state, http.MethodGet, authBase+"/2sv/trust", nil, c.authHeaders(state))
-	if err != nil || response.StatusCode < 200 || response.StatusCode >= 300 {
-		return errors.New("Apple Account web session trust failed")
+	response, _, err = c.preAuthRequest(ctx, state, http.MethodGet, authBase+"/2sv/trust", nil, c.authHeaders(state))
+	if err != nil {
+		return fmt.Errorf("Apple Account web session trust failed (%s)", netdiag.Kind(err))
+	}
+	if response.StatusCode < 200 || response.StatusCode >= 300 {
+		return fmt.Errorf("Apple Account web session trust failed (HTTP %d)", response.StatusCode)
 	}
 	// The normal password/2FA portal flow establishes its session directly and
 	// returns no OAuth grant code. Only the native App SSO takeover branch emits

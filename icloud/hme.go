@@ -3,9 +3,7 @@ package icloud
 import (
 	"bytes"
 	"context"
-	"crypto/pbkdf2"
 	"crypto/rand"
-	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -22,6 +20,7 @@ import (
 	"time"
 
 	"github.com/Laky-64/appleservices/gsa"
+	"github.com/Laky-64/appleservices/internal/netdiag"
 	"github.com/Laky-64/appleservices/internal/srp"
 )
 
@@ -31,8 +30,11 @@ const (
 	hmeWebUserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/147.0.0.0 Safari/537.36"
 )
 
+var hmeEntitlementRetryDelay = 2 * time.Second
+
 var (
 	ErrHMEAuthenticationRequired      = errors.New("hide my email web authentication required")
+	ErrHMEVerificationRequired        = errors.New("Apple Web 验证未完成，需要人工处理")
 	ErrHMEWebRepairRequired           = errors.New("Apple 要求先接受当前 iCloud Web 条款")
 	ErrHMEWebRepairSessionUnavailable = errors.New("没有可复用的 iCloud Web repair 会话")
 )
@@ -77,13 +79,20 @@ type hmeSession struct {
 }
 
 type HideMyEmailClient struct {
-	appleID     string
-	sessionPath string
-	authBase    string
-	setupBase   string
-	http        *http.Client
-	jar         http.CookieJar
-	session     hmeSession
+	questions     SecurityQuestionsProvider
+	serviceName   string // empty preserves the Hide My Email service
+	appleID       string
+	sessionPath   string
+	authBase      string
+	setupBase     string
+	http          *http.Client
+	jar           http.CookieJar
+	session       hmeSession
+	pendingRepair *hmeAuthState
+}
+
+func (c *HideMyEmailClient) SetSecurityQuestionsProvider(provider SecurityQuestionsProvider) {
+	c.questions = provider
 }
 
 // NewHideMyEmailClient creates an account-bound client. Web cookies are kept
@@ -106,11 +115,12 @@ func NewHideMyEmailClient(accountDir, appleID string) (*HideMyEmailClient, error
 }
 
 func (c *HideMyEmailClient) resetHTTP() {
+	c.pendingRepair = nil
 	jar, _ := cookiejar.New(nil)
 	transport := gsa.AppleRootTransport().(*http.Transport)
 	transport.Proxy = nil
-	c.jar = jar
-	c.http = &http.Client{Jar: jar, Transport: transport, Timeout: 35 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	c.jar = &webSessionJar{CookieJar: jar}
+	c.http = &http.Client{Jar: c.jar, Transport: transport, Timeout: 35 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 }
 
 func randomHex(bytesCount int) string {
@@ -136,7 +146,11 @@ func (c *HideMyEmailClient) loadSession() error {
 		if parseErr != nil || u.Scheme != "https" || u.Hostname() == "" || item.Name == "" {
 			continue
 		}
-		c.jar.SetCookies(u, []*http.Cookie{{Name: item.Name, Value: item.Value, Path: item.Path, Secure: item.Secure, Expires: item.Expires}})
+		if jar, ok := c.jar.(*webSessionJar); ok {
+			jar.restore(u, item)
+		} else {
+			c.jar.SetCookies(u, []*http.Cookie{{Name: item.Name, Value: item.Value, Path: item.Path, Secure: item.Secure, Expires: item.Expires}})
+		}
 	}
 	return nil
 }
@@ -177,6 +191,7 @@ func (c *HideMyEmailClient) saveSession() error {
 }
 
 type hmeAuthState struct {
+	fdClientInfo                   string
 	frameID, clientID, srpSession  string
 	authAttributes, sessionID      string
 	scnt, sessionToken, trustToken string
@@ -231,14 +246,46 @@ func (c *HideMyEmailClient) authHeaders(state *hmeAuthState) http.Header {
 	h.Set("X-Apple-Locale", "zh_CN")
 	h.Set("X-Apple-Offer-Security-Upgrade", "1")
 	h.Set("X-Apple-Privacy-Consent", "true")
-	h.Set("X-Apple-I-FD-Client-Info", hmeFDClientInfo())
+	if state.fdClientInfo == "" {
+		state.fdClientInfo = hmeFDClientInfo()
+	}
+	h.Set("X-Apple-I-FD-Client-Info", state.fdClientInfo)
 	h.Set("X-Requested-With", "XMLHttpRequest")
 	h.Set("Content-Type", "application/json")
 	h.Set("Accept", "application/json")
-	h.Set("Origin", c.authBase)
+	if authURL, err := url.Parse(c.authBase); err == nil {
+		h.Set("Origin", authURL.Scheme+"://"+authURL.Host)
+	}
 	h.Set("Referer", c.authBase+"/")
 	h.Set("User-Agent", hmeWebUserAgent)
 	return h
+}
+
+func closeIdleHTTPConnections(client *http.Client) {
+	if client == nil {
+		return
+	}
+	if tr, ok := client.Transport.(interface{ CloseIdleConnections() }); ok {
+		tr.CloseIdleConnections()
+	}
+}
+
+func isRetryablePreAuthTransportError(ctx context.Context, response *http.Response, err error) bool {
+	if err == nil || response != nil || (ctx != nil && ctx.Err() != nil) {
+		return false
+	}
+	return !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded)
+}
+
+func waitPreAuthRetry(ctx context.Context) error {
+	timer := time.NewTimer(300 * time.Millisecond)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
 }
 
 func (c *HideMyEmailClient) authRequest(ctx context.Context, state *hmeAuthState, method, endpoint string, body []byte, headers http.Header) (*http.Response, []byte, error) {
@@ -260,6 +307,21 @@ func (c *HideMyEmailClient) authRequest(ctx context.Context, state *hmeAuthState
 	return response, data, nil
 }
 
+// preAuthRequest retries at most once on a pure transport drop before any
+// password proof is sent (e.g. a rotating proxy closing a keep-alive tunnel).
+// Never call it for /signin/complete, 2FA verification, or trust writes.
+func (c *HideMyEmailClient) preAuthRequest(ctx context.Context, state *hmeAuthState, method, endpoint string, body []byte, headers http.Header) (*http.Response, []byte, error) {
+	response, data, err := c.authRequest(ctx, state, method, endpoint, body, headers)
+	if !isRetryablePreAuthTransportError(ctx, response, err) {
+		return response, data, err
+	}
+	closeIdleHTTPConnections(c.http)
+	if waitErr := waitPreAuthRetry(ctx); waitErr != nil {
+		return nil, nil, waitErr
+	}
+	return c.authRequest(ctx, state, method, endpoint, body, headers)
+}
+
 // Authenticate creates a dedicated iCloud Web session. codeProvider runs only
 // after Apple has issued a trusted-device challenge for this same account.
 func (c *HideMyEmailClient) Authenticate(ctx context.Context, password string, codeProvider func(context.Context) (string, error)) error {
@@ -276,6 +338,11 @@ func (c *HideMyEmailClient) AuthenticateAndAcceptTerms(ctx context.Context, pass
 // AcceptPendingTerms uses a previously saved, account-bound repair session.
 // It does not authenticate, create aliases, or alter family membership.
 func (c *HideMyEmailClient) AcceptPendingTerms(ctx context.Context) error {
+	if c.pendingRepair != nil {
+		state := c.pendingRepair
+		c.pendingRepair = nil
+		return c.accountLogin(ctx, state, true)
+	}
 	setupBase := c.setupBase
 	locale := "en-us"
 	if strings.EqualFold(c.session.AccountCountry, "CHN") || strings.EqualFold(c.session.AccountCountry, "CN") {
@@ -307,28 +374,37 @@ func (c *HideMyEmailClient) authenticate(ctx context.Context, password string, c
 		return errors.New("hide my email web login requires the current account password")
 	}
 	c.resetHTTP()
-	state := &hmeAuthState{frameID: randomHex(16), clientID: hmeOAuthClient}
-	query := url.Values{"frame_id": {"auth-" + state.frameID}, "language": {"en_US"}, "skVersion": {"7"}, "iframeId": {"auth-" + state.frameID}, "client_id": {state.clientID}, "redirect_uri": {"https://www.icloud.com"}, "response_type": {"code"}, "response_mode": {"web_message"}, "state": {"auth-" + state.frameID}, "authVersion": {"latest"}}
+	state := &hmeAuthState{frameID: "auth-" + randomHex(16), clientID: hmeOAuthClient}
+	query := url.Values{"frame_id": {state.frameID}, "language": {"en_US"}, "skVersion": {"7"}, "iframeId": {state.frameID}, "client_id": {state.clientID}, "redirect_uri": {"https://www.icloud.com"}, "response_type": {"code"}, "response_mode": {"web_message"}, "state": {state.frameID}, "authVersion": {"latest"}}
 	startHeaders := make(http.Header)
 	startHeaders.Set("Accept", "*/*")
 	startHeaders.Set("User-Agent", hmeWebUserAgent)
-	response, _, err := c.authRequest(ctx, state, http.MethodGet, c.authBase+"/authorize/signin?"+query.Encode(), nil, startHeaders)
-	if err != nil || response.StatusCode < 200 || response.StatusCode >= 300 {
+	response, _, err := c.preAuthRequest(ctx, state, http.MethodGet, c.authBase+"/authorize/signin?"+query.Encode(), nil, startHeaders)
+	if err != nil {
+		return fmt.Errorf("Apple web authentication could not be initialized (%s)", netdiag.Kind(err))
+	}
+	if response.StatusCode < 200 || response.StatusCode >= 300 {
 		return errors.New("Apple web authentication could not be initialized")
 	}
 
 	federateBody, _ := json.Marshal(map[string]any{"accountName": c.appleID, "rememberMe": true})
-	response, _, err = c.authRequest(ctx, state, http.MethodPost, c.authBase+"/federate?isRememberMeEnabled=true", federateBody, c.authHeaders(state))
-	if err != nil || response.StatusCode < 200 || response.StatusCode >= 300 {
+	response, _, err = c.preAuthRequest(ctx, state, http.MethodPost, c.authBase+"/federate?isRememberMeEnabled=true", federateBody, c.authHeaders(state))
+	if err != nil {
+		return fmt.Errorf("Apple web account federation failed (%s)", netdiag.Kind(err))
+	}
+	if response.StatusCode < 200 || response.StatusCode >= 300 {
 		return errors.New("Apple web account federation failed")
 	}
 
 	params := srp.NewParams()
 	srpClient := srp.NewClient(params, c.appleID)
 	initBody, _ := json.Marshal(map[string]any{"a": base64.StdEncoding.EncodeToString(srpClient.PublicA().Bytes()), "accountName": c.appleID, "protocols": []string{"s2k", "s2k_fo"}})
-	response, initData, err := c.authRequest(ctx, state, http.MethodPost, c.authBase+"/signin/init", initBody, c.authHeaders(state))
-	if err != nil || response.StatusCode < 200 || response.StatusCode >= 300 {
-		return errors.New("Apple web SRP challenge failed")
+	response, initData, err := c.preAuthRequest(ctx, state, http.MethodPost, c.authBase+"/signin/init", initBody, c.authHeaders(state))
+	if err != nil {
+		return fmt.Errorf("Apple web SRP challenge failed (%s)", netdiag.Kind(err))
+	}
+	if response.StatusCode < 200 || response.StatusCode >= 300 {
+		return fmt.Errorf("SRP init: %w", primaryMailLoginError(response.StatusCode, initData))
 	}
 	var challenge struct {
 		Iteration            int `json:"iteration"`
@@ -343,8 +419,7 @@ func (c *HideMyEmailClient) authenticate(ctx context.Context, password string, c
 	if saltErr != nil || bErr != nil {
 		return errors.New("Apple web SRP challenge encoding was invalid")
 	}
-	passwordHash := sha256.Sum256([]byte(password))
-	passwordKey, keyErr := pbkdf2.Key(sha256.New, string(passwordHash[:]), salt, challenge.Iteration, 32)
+	passwordKey, keyErr := deriveWebPasswordKey(password, challenge.Protocol, salt, challenge.Iteration)
 	if keyErr != nil {
 		return keyErr
 	}
@@ -358,39 +433,67 @@ func (c *HideMyEmailClient) authenticate(ctx context.Context, password string, c
 		return proofErr
 	}
 	completeBody, _ := json.Marshal(map[string]any{"accountName": c.appleID, "rememberMe": true, "trustTokens": []string{}, "m1": base64.StdEncoding.EncodeToString(m1), "c": state.srpSession, "m2": base64.StdEncoding.EncodeToString(m2)})
-	response, _, err = c.authRequest(ctx, state, http.MethodPost, c.authBase+"/signin/complete?isRememberMeEnabled=true", completeBody, c.authHeaders(state))
+	response, completeData, err := c.authRequest(ctx, state, http.MethodPost, c.authBase+"/signin/complete?isRememberMeEnabled=true", completeBody, c.authHeaders(state))
 	if err != nil {
 		return err
 	}
-	if response.StatusCode == http.StatusConflict {
+	if securityQuestionChallenge(response.StatusCode, completeData) {
+		if err := answerSecurityQuestions(ctx, c.authBase, state, c.authRequest, c.authHeaders, c.questions); err != nil {
+			return err
+		}
+	} else if response.StatusCode == http.StatusConflict {
+		if c.serviceName == "mccgateway" {
+			var challenge struct {
+				AuthType string `json:"authType"`
+			}
+			_ = json.Unmarshal(completeData, &challenge)
+			if challenge.AuthType != "hsa2" {
+				return errors.New("Apple 要求额外账号验证（如安全提示问题），请先在 iCloud.com/mail 完成验证后重新连接")
+			}
+		}
 		if codeProvider == nil {
 			return ErrHMEAuthenticationRequired
 		}
 		response, _, err = c.authRequest(ctx, state, http.MethodPut, c.authBase+"/verify/trusteddevice/securitycode", nil, c.authHeaders(state))
-		if err != nil || response.StatusCode < 200 || response.StatusCode >= 300 {
-			return errors.New("Apple trusted-device code request failed")
+		if err != nil {
+			return fmt.Errorf("Apple trusted-device code request failed (%s)", netdiag.Kind(err))
+		}
+		if response.StatusCode < 200 || response.StatusCode >= 300 {
+			return fmt.Errorf("Apple trusted-device code request failed (HTTP %d)", response.StatusCode)
 		}
 		codeCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
 		code, codeErr := codeProvider(codeCtx)
 		cancel()
 		if codeErr != nil || len(strings.TrimSpace(code)) != 6 {
-			return errors.New("local trusted-device code generation failed")
+			return ErrHMEVerificationRequired
 		}
+		// Waiting for the next 30-second TOTP window can outlive a rotating
+		// proxy's keep-alive tunnel; dial a fresh connection for the code POST.
+		closeIdleHTTPConnections(c.http)
 		verifyBody, _ := json.Marshal(map[string]any{"securityCode": map[string]string{"code": strings.TrimSpace(code)}})
 		response, verifyData, err := c.authRequest(ctx, state, http.MethodPost, c.authBase+"/verify/trusteddevice/securitycode", verifyBody, c.authHeaders(state))
 		for index := range verifyBody {
 			verifyBody[index] = 0
 		}
 		code = ""
-		if err != nil || !((response.StatusCode >= 200 && response.StatusCode < 300) || (response.StatusCode == http.StatusConflict && state.sessionToken != "" && bytes.Contains(verifyData, []byte(`"valid":true`)))) {
-			return errors.New("Apple rejected the trusted-device verification code")
+		if err != nil {
+			return fmt.Errorf("%w (%s)", ErrHMEVerificationRequired, netdiag.Kind(err))
+		}
+		if !((response.StatusCode >= 200 && response.StatusCode < 300) || (response.StatusCode == http.StatusConflict && state.sessionToken != "" && bytes.Contains(verifyData, []byte(`"valid":true`)))) {
+			return fmt.Errorf("%w (HTTP %d)", ErrHMEVerificationRequired, response.StatusCode)
 		}
 	} else if response.StatusCode < 200 || response.StatusCode >= 300 {
-		return errors.New("Apple web credentials were rejected")
+		if c.serviceName == "mccgateway" {
+			return primaryMailLoginError(response.StatusCode, completeData)
+		}
+		return fmt.Errorf("Apple web credentials were rejected (HTTP %d)", response.StatusCode)
 	}
-	response, _, err = c.authRequest(ctx, state, http.MethodGet, c.authBase+"/2sv/trust", nil, c.authHeaders(state))
-	if err != nil || response.StatusCode < 200 || response.StatusCode >= 300 {
-		return errors.New("Apple web session trust failed")
+	response, _, err = c.preAuthRequest(ctx, state, http.MethodGet, c.authBase+"/2sv/trust", nil, c.authHeaders(state))
+	if err != nil {
+		return fmt.Errorf("Apple web session trust failed (%s)", netdiag.Kind(err))
+	}
+	if response.StatusCode < 200 || response.StatusCode >= 300 {
+		return fmt.Errorf("Apple web session trust failed (HTTP %d)", response.StatusCode)
 	}
 	return c.accountLogin(ctx, state, acceptTerms)
 }
@@ -418,9 +521,11 @@ type hmeAccountLoginResult struct {
 	DSInfo struct {
 		DSID         string `json:"dsid"`
 		LanguageCode string `json:"languageCode"`
+		AppleID      string `json:"appleId"`
 	} `json:"dsInfo"`
 	Webservices map[string]struct {
-		URL string `json:"url"`
+		URL    string `json:"url"`
+		Status string `json:"status"`
 	} `json:"webservices"`
 	TermsUpdateNeeded bool `json:"termsUpdateNeeded"`
 }
@@ -431,42 +536,76 @@ func (c *HideMyEmailClient) accountLogin(ctx context.Context, state *hmeAuthStat
 		setupBase = "https://setup.icloud.com.cn/setup/ws/1"
 	}
 	loginBody, _ := json.Marshal(map[string]any{"dsWebAuthToken": state.sessionToken, "accountCountryCode": state.accountCountry, "extended_login": true, "trustToken": state.trustToken})
-	data, err := c.hmeSetupRequest(ctx, http.MethodPost, setupBase+"/accountLogin", loginBody)
+	data, err := c.hmeSetupRequest(ctx, http.MethodPost, setupBase+"/accountLogin", loginBody, true)
 	if err != nil {
-		return errors.New("Apple iCloud Web session establishment failed")
+		return fmt.Errorf("Apple iCloud Web session establishment failed (%v)", err)
 	}
 	var result hmeAccountLoginResult
 	if json.Unmarshal(data, &result) != nil || result.DSInfo.DSID == "" {
-		return errors.New("iCloud+ Hide My Email is unavailable for this account")
+		return errors.New("Apple iCloud Web accountLogin 响应缺少账号信息")
 	}
 	if result.TermsUpdateNeeded {
 		if !acceptTerms {
+			c.pendingRepair = state
 			return ErrHMEWebRepairRequired
 		}
 		if err := c.acceptHMEWebTerms(ctx, setupBase, result.DSInfo.LanguageCode); err != nil {
 			return err
 		}
-		data, err = c.hmeSetupRequest(ctx, http.MethodPost, setupBase+"/accountLogin", loginBody)
+		data, err = c.hmeSetupRequest(ctx, http.MethodPost, setupBase+"/accountLogin", loginBody, true)
 		result = hmeAccountLoginResult{}
 		if err != nil || json.Unmarshal(data, &result) != nil || result.TermsUpdateNeeded {
 			return errors.New("Apple 未确认 iCloud Web 条款接受状态")
 		}
 	}
-	if result.Webservices["premiummailsettings"].URL == "" {
-		return errors.New("iCloud+ Hide My Email is unavailable for this account")
+	serviceName := c.serviceName
+	if serviceName == "" {
+		serviceName = "premiummailsettings"
 	}
-	c.session = hmeSession{AppleID: c.appleID, DSID: result.DSInfo.DSID, ClientID: randomHex(16), ServiceURL: strings.TrimRight(result.Webservices["premiummailsettings"].URL, "/"), AccountCountry: state.accountCountry}
+	// Already-provisioned legacy mailboxes need only the mail service. Do not
+	// fail their existence check merely because creation is unavailable.
+	if serviceName == "mccgateway" && result.Webservices[serviceName].URL == "" && result.Webservices["mail"].URL != "" {
+		serviceName = "mail"
+	}
+	if serviceName == "premiummailsettings" && result.Webservices[serviceName].URL == "" {
+		// Newly joined family members can briefly miss premiummailsettings on
+		// the first accountLogin; re-check once with the same session token.
+		timer := time.NewTimer(hmeEntitlementRetryDelay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
+		}
+		if retryData, retryErr := c.hmeSetupRequest(ctx, http.MethodPost, setupBase+"/accountLogin", loginBody, true); retryErr == nil {
+			var refreshed hmeAccountLoginResult
+			if json.Unmarshal(retryData, &refreshed) == nil && refreshed.DSInfo.DSID != "" && !refreshed.TermsUpdateNeeded {
+				result = refreshed
+			}
+		}
+	}
+	if result.Webservices[serviceName].URL == "" {
+		if serviceName == "mccgateway" {
+			return errors.New("Apple 未提供 iCloud 邮箱创建服务，请在 iCloud.com/mail 检查账号资格")
+		}
+		return errors.New("Apple 暂未为当前账号提供 iCloud+ 隐藏邮件地址服务（若刚加入家庭共享，请稍候重试）")
+	}
+	c.session = hmeSession{AppleID: c.appleID, DSID: result.DSInfo.DSID, ClientID: randomHex(16), ServiceURL: strings.TrimRight(result.Webservices[serviceName].URL, "/"), AccountCountry: state.accountCountry}
+	c.pendingRepair = nil
 	serviceURL, _ := url.Parse(c.session.ServiceURL)
 	if err := validateHMEWebCookies(c.jar.Cookies(serviceURL)); err != nil {
+		if errors.Is(err, ErrHMEWebRepairRequired) {
+			c.pendingRepair = state
+		}
 		return err
 	}
 	return c.saveSession()
 }
 
-func (c *HideMyEmailClient) hmeSetupRequest(ctx context.Context, method, endpoint string, body []byte) ([]byte, error) {
+func (c *HideMyEmailClient) hmeSetupRequestOnce(ctx context.Context, method, endpoint string, body []byte) (*http.Response, []byte, error) {
 	request, err := http.NewRequestWithContext(ctx, method, endpoint, bytes.NewReader(body))
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	request.Header.Set("Content-Type", "application/json")
 	request.Header.Set("Accept", "*/*")
@@ -475,12 +614,33 @@ func (c *HideMyEmailClient) hmeSetupRequest(ctx context.Context, method, endpoin
 	request.Header.Set("User-Agent", hmeWebUserAgent)
 	response, err := c.http.Do(request)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	defer response.Body.Close()
 	data, readErr := io.ReadAll(io.LimitReader(response.Body, (4<<20)+1))
-	if readErr != nil || len(data) > 4<<20 || response.StatusCode < 200 || response.StatusCode >= 300 {
-		return nil, errors.New("Apple iCloud Web setup request failed")
+	if readErr != nil || len(data) > 4<<20 {
+		return response, nil, errors.New("invalid response")
+	}
+	if response.StatusCode < 200 || response.StatusCode >= 300 {
+		return response, nil, fmt.Errorf("HTTP %d", response.StatusCode)
+	}
+	return response, data, nil
+}
+
+func (c *HideMyEmailClient) hmeSetupRequest(ctx context.Context, method, endpoint string, body []byte, retryTransport bool) ([]byte, error) {
+	response, data, err := c.hmeSetupRequestOnce(ctx, method, endpoint, body)
+	if retryTransport && isRetryablePreAuthTransportError(ctx, response, err) {
+		closeIdleHTTPConnections(c.http)
+		if waitErr := waitPreAuthRetry(ctx); waitErr != nil {
+			return nil, waitErr
+		}
+		response, data, err = c.hmeSetupRequestOnce(ctx, method, endpoint, body)
+	}
+	if err != nil {
+		if response == nil {
+			return nil, errors.New(netdiag.Kind(err))
+		}
+		return nil, err
 	}
 	return data, nil
 }
@@ -490,7 +650,7 @@ func (c *HideMyEmailClient) acceptHMEWebTerms(ctx context.Context, setupBase, lo
 		locale = "zh-cn"
 	}
 	body, _ := json.Marshal(map[string]string{"locale": locale})
-	data, err := c.hmeSetupRequest(ctx, http.MethodGet, strings.TrimRight(setupBase, "/")+"/getTerms", body)
+	data, err := c.hmeSetupRequest(ctx, http.MethodGet, strings.TrimRight(setupBase, "/")+"/getTerms", body, true)
 	if err != nil {
 		return errors.New("无法读取 Apple 当前 iCloud Web 条款版本")
 	}
@@ -503,7 +663,7 @@ func (c *HideMyEmailClient) acceptHMEWebTerms(ctx context.Context, setupBase, lo
 		return errors.New("Apple 未返回有效的 iCloud Web 条款版本")
 	}
 	body, _ = json.Marshal(map[string]int{"acceptedICloudTerms": terms.ICloudTerms.Version})
-	if _, err = c.hmeSetupRequest(ctx, http.MethodGet, strings.TrimRight(setupBase, "/")+"/repairDone", body); err != nil {
+	if _, err = c.hmeSetupRequest(ctx, http.MethodGet, strings.TrimRight(setupBase, "/")+"/repairDone", body, false); err != nil {
 		return errors.New("Apple 未接受 iCloud Web 条款确认")
 	}
 	return nil
@@ -532,30 +692,44 @@ func (c *HideMyEmailClient) request(ctx context.Context, method, path string, pa
 	query.Set("clientId", c.session.ClientID)
 	query.Set("dsid", c.session.DSID)
 	endpoint.RawQuery = query.Encode()
-	var body io.Reader
+	var bodyBytes []byte
 	if payload != nil {
-		data, marshalErr := json.Marshal(payload)
+		var marshalErr error
+		bodyBytes, marshalErr = json.Marshal(payload)
 		if marshalErr != nil {
 			return marshalErr
 		}
-		body = bytes.NewReader(data)
-	}
-	request, err := http.NewRequestWithContext(ctx, method, endpoint.String(), body)
-	if err != nil {
-		return err
 	}
 	origin := "https://www.icloud.com"
 	if strings.HasSuffix(strings.ToLower(endpoint.Hostname()), ".icloud.com.cn") {
 		origin = "https://www.icloud.com.cn"
 	}
-	request.Header.Set("Origin", origin)
-	request.Header.Set("Referer", origin+"/")
-	request.Header.Set("User-Agent", hmeWebUserAgent)
-	request.Header.Set("Accept", "*/*")
-	request.Header.Set("Content-Type", "text/plain")
-	response, err := c.http.Do(request)
+	doOnce := func() (*http.Response, error) {
+		var body io.Reader
+		if bodyBytes != nil {
+			body = bytes.NewReader(bodyBytes)
+		}
+		request, reqErr := http.NewRequestWithContext(ctx, method, endpoint.String(), body)
+		if reqErr != nil {
+			return nil, reqErr
+		}
+		request.Header.Set("Origin", origin)
+		request.Header.Set("Referer", origin+"/")
+		request.Header.Set("User-Agent", hmeWebUserAgent)
+		request.Header.Set("Accept", "*/*")
+		request.Header.Set("Content-Type", "text/plain")
+		return c.http.Do(request)
+	}
+	response, err := doOnce()
+	if method == http.MethodGet && payload == nil && isRetryablePreAuthTransportError(ctx, response, err) {
+		closeIdleHTTPConnections(c.http)
+		if waitErr := waitPreAuthRetry(ctx); waitErr != nil {
+			return waitErr
+		}
+		response, err = doOnce()
+	}
 	if err != nil {
-		return err
+		return fmt.Errorf("Hide My Email request failed (%s)", netdiag.Kind(err))
 	}
 	data, readErr := io.ReadAll(io.LimitReader(response.Body, (4<<20)+1))
 	response.Body.Close()

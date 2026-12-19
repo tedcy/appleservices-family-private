@@ -13,6 +13,15 @@ import (
 
 type headerProvider map[string]string
 
+func TestInvalidResponseTemporaryClassification(t *testing.T) {
+	for _, status := range []int{0, 200, 403, 404, 429, 500, 503} {
+		err := &invalidResponseError{status: status}
+		if err.Temporary() != (status == 0 || status/100 == 5) {
+			t.Fatalf("incorrect temporary classification for %d", status)
+		}
+	}
+}
+
 func (p headerProvider) Headers() (map[string]string, error) { return p, nil }
 
 type roundTripFunc func(*http.Request) (*http.Response, error)
@@ -31,7 +40,9 @@ func plistResponse(t *testing.T, v map[string]any) *http.Response {
 func TestGrandSlamNormalizesWireHeaderAndCPD(t *testing.T) {
 	oldInfo := "<MacBookPro13,2> <macOS;13.1;22C65> <com.apple.AuthKit/1 (com.apple.dt.Xcode/3594.4.19)>"
 	expected := "<MacBookPro13,2> <macOS;13.1;22C65> <com.apple.AuthKit/1 (com.apple.akd/1.0)>"
-	p := headerProvider{"x-mme-client-info": oldInfo, "User-Agent": "test-akd", "X-Apple-I-MD": "test-md"}
+	p := headerProvider{"x-mme-client-info": oldInfo, "User-Agent": "test-akd", "X-Apple-I-MD": "test-md",
+		"X-Apple-I-MD-M": "test-machine", "X-Mme-Device-Id": "test-device",
+		"X-Apple-I-MD-LU": "test-lookup", "X-Apple-I-MD-RINFO": "test-routing"}
 	c := NewClient(p)
 	c.transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
 		if r.Header.Get("X-Mme-Client-Info") != expected || r.Header.Get("User-Agent") != "test-akd" {
@@ -47,6 +58,12 @@ func TestGrandSlamNormalizesWireHeaderAndCPD(t *testing.T) {
 		}
 		request := envelope["Request"].(map[string]any)
 		cpd := request["cpd"].(map[string]any)
+		for _, key := range []string{"X-Apple-I-MD", "X-Apple-I-MD-M", "X-Mme-Device-Id",
+			"X-Apple-I-MD-LU", "X-Apple-I-MD-RINFO"} {
+			if r.Header.Get(key) != p[key] || cpd[key] != p[key] {
+				t.Errorf("HTTP and cpd machine identity differ for %s", key)
+			}
+		}
 		if cpd["X-Mme-Client-Info"] != expected || cpd["X-Apple-I-MD"] != "test-md" || cpd["User-Agent"] != nil {
 			t.Error("GSA CPD differs from compatible identity or contains HTTP-only User-Agent")
 		}
@@ -98,26 +115,33 @@ func TestGrandSlamStopsOnUnknownProtocol(t *testing.T) {
 	}
 }
 
-func TestGrandSlamErrorsIdentifyStage(t *testing.T) {
-	// 429 and 5xx are dropped requests, not answers: they are resent, and only
-	// a permanent status is reported as an HTTP rejection.
-	for _, status := range []int{429, 503} {
-		if !retryableGSAStatus(status) {
-			t.Fatalf("status %d is not treated as a dropped request", status)
-		}
+func TestGrandSlamNeverReplaysAuthenticationPOST(t *testing.T) {
+	for _, tc := range []struct {
+		status int
+		body   string
+	}{
+		{200, ""}, {200, "<html>unavailable</html>"}, {200, "<plist><dict/></plist>"},
+		{204, ""}, {307, ""}, {308, ""}, {403, ""}, {404, ""}, {429, ""},
+		{500, ""}, {502, ""}, {503, ""}, {504, ""},
+	} {
 		c := NewClient(headerProvider{})
 		requests := 0
 		c.transport = roundTripFunc(func(*http.Request) (*http.Response, error) {
 			requests++
-			return &http.Response{StatusCode: status, Header: http.Header{}, Body: io.NopCloser(strings.NewReader("test error"))}, nil
+			if requests > 1 {
+				t.Fatalf("status %d replayed a login request", tc.status)
+			}
+			return &http.Response{StatusCode: tc.status, Header: http.Header{"Location": {"https://redirect.example.test/"}}, Body: io.NopCloser(strings.NewReader(tc.body))}, nil
 		})
-		if _, err := c.doRequest(map[string]any{"o": "init"}); err == nil {
-			t.Fatal("exhausted retries were reported as success")
-		}
-		if requests != gsaRequestAttempts {
-			t.Fatalf("made %d attempts, want %d", requests, gsaRequestAttempts)
+		_, err := c.doRequest(map[string]any{"o": "complete"})
+		var invalid *invalidResponseError
+		if !errors.As(err, &invalid) || invalid.HTTPStatusCode() != tc.status || requests != 1 {
+			t.Fatalf("status %d: requests=%d error=%T", tc.status, requests, err)
 		}
 	}
+}
+
+func TestGrandSlamErrorsIdentifyStage(t *testing.T) {
 	for _, status := range []int{400, 401, 405} {
 		c := NewClient(headerProvider{})
 		c.transport = roundTripFunc(func(*http.Request) (*http.Response, error) {

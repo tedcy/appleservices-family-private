@@ -103,3 +103,43 @@ func TestSummarizeFamilyMembersAndAccountBinding(t *testing.T) {
 		t.Fatalf("unexpected member binding %q", got)
 	}
 }
+
+func TestValidateFamilyDetailsDoesNotInventNonMembership(t *testing.T) {
+	for _, value := range []map[string]any{
+		{"status": 0, "status-message": "Success", "age-category": "adult"},
+		{"is-member-of-family": "false"},
+		{"is-member-of-family": true},
+		{"is-member-of-family": false, "family-members": []any{map[string]any{"is-me": true}}},
+		{"is-member-of-family": false, "error": "private"},
+	} {
+		if validateFamilyDetails(value) == nil {
+			t.Fatal("incomplete response accepted as membership evidence")
+		}
+	}
+	for _, value := range []map[string]any{
+		{"is-member-of-family": false},
+		{"is-member-of-family": true, "family-members": []any{map[string]any{"is-me": true, "member-is-organizer": true}}},
+	} {
+		if err := validateFamilyDetails(value); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestSafeFamilyStatusIncludesSafeTitleAndRedactsEmail(t *testing.T) {
+	got := safeFamilyStatus(map[string]any{
+		"title":          "Already in Family",
+		"status-message": "View member details at any time in iCloud preferences.",
+	})
+	want := "title=Already in Family,status-message=View member details at any time in iCloud preferences."
+	if got != want {
+		t.Fatalf("safeFamilyStatus() = %q, want %q", got, want)
+	}
+	redacted := safeFamilyStatus(map[string]any{
+		"title":          "user@example.com is already in a family",
+		"status-message": "View member details at any time in iCloud preferences.",
+	})
+	if redacted != "status-message=View member details at any time in iCloud preferences." {
+		t.Fatalf("safeFamilyStatus() leaked email: %q", redacted)
+	}
+}

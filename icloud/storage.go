@@ -7,13 +7,26 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"time"
 
+	"github.com/Laky-64/appleservices/gsa"
 	"howett.net/plist"
 )
+
+func newStorageHTTPClient() (*http.Client, func()) {
+	transport := gsa.AppleRootTransport().(*http.Transport)
+	client := &http.Client{
+		Transport:     transport,
+		Timeout:       30 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
+	return client, transport.CloseIdleConnections
+}
 
 // StorageInfo intentionally contains no endpoint URLs or authentication tokens.
 type StorageInfo struct {
@@ -35,28 +48,25 @@ type StorageError struct {
 var accountSettingsURL = "https://setup.icloud.com/setup/get_account_settings"
 
 func HasStorageInfoEndpoint(sd map[string]any) bool {
-	_, ok := quotaConfig(sd)["storageInfoURL"].(string)
-	return ok
+	return quotaTemplate(sd, "storageInfoURL") != ""
 }
 
 func HasStoragePlanEndpoint(sd map[string]any) bool {
-	_, ok := quotaConfig(sd)["storagePlanURL"].(string)
-	return ok
+	return quotaTemplate(sd, "storagePlanURL") != ""
 }
 
 // HasQuotaUpdateEndpoint reports the native Windows iCloud upgrade route.
 // It is supplied by account settings and is distinct from the Store's
 // presentOffers endpoint.
 func HasQuotaUpdateEndpoint(sd map[string]any) bool {
-	_, ok := quotaConfig(sd)["quotaUpdateURL"].(string)
-	return ok
+	return quotaTemplate(sd, "quotaUpdateURL") != ""
 }
 
 // ResolveQuotaUpdateEndpoint mirrors AOSKit's quota upgrade URL expansion.
 // The Windows client replaces these three server supplied placeholders; the
 // literal UDID value is part of that native route and is not the SAP GUID.
 func ResolveQuotaUpdateEndpoint(sd map[string]any, appleID, prsID string) (string, error) {
-	template, _ := quotaConfig(sd)["quotaUpdateURL"].(string)
+	template := quotaTemplate(sd, "quotaUpdateURL")
 	if template == "" || !appleEndpoint(template) {
 		return "", &StorageError{Stage: "configuration"}
 	}
@@ -88,7 +98,8 @@ func FetchAccountSettings(ctx context.Context, dsid, adsid, token string, header
 	request.Header.Set("X-MMe-Language", "en")
 	request.Header.Set("Accept", "application/x-plist")
 	request.Header.Set("User-Agent", "com.apple.iCloudHelper/282 CFNetwork/1408.0.4 Darwin/22.5.0")
-	client := &http.Client{Timeout: 30 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	client, cleanup := newStorageHTTPClient()
+	defer cleanup()
 	response, err := client.Do(request)
 	if err != nil {
 		return nil, &StorageError{Stage: "settings-transport"}
@@ -139,41 +150,37 @@ func dictionary(m map[string]any, key string) map[string]any {
 	return v
 }
 
-func quotaConfig(sd map[string]any) map[string]any {
-	if q := dictionary(sd, "com.apple.Dataclass.Quota"); q != nil {
-		return q
+// A partial map (e.g. offers only) must not hide the requested endpoint
+// in account settings. Prefer the known layouts over a recursive search.
+func quotaTemplate(sd map[string]any, key string) string {
+	for _, source := range []map[string]any{sd, dictionary(sd, "account-settings")} {
+		for _, config := range []map[string]any{
+			dictionary(source, "com.apple.Dataclass.Quota"),
+			dictionary(dictionary(source, "mme-info"), "quota"),
+			dictionary(dictionary(source, "config"), "com.apple.Dataclass.Quota"),
+			source,
+		} {
+			if template, _ := config[key].(string); template != "" {
+				return template
+			}
+		}
 	}
-	if q := dictionary(dictionary(sd, "mme-info"), "quota"); q != nil {
-		return q
-	}
-	if q := dictionary(dictionary(sd, "config"), "com.apple.Dataclass.Quota"); q != nil {
-		return q
-	}
-	// Apple has returned the quota block at different nesting levels in
-	// loginDelegates responses. Walk only maps and stop at the first map that
-	// contains a supported endpoint template.
-	var walk func(map[string]any, int) map[string]any
-	walk = func(current map[string]any, depth int) map[string]any {
+	var walk func(map[string]any, int) string
+	walk = func(current map[string]any, depth int) string {
 		if depth > 8 {
-			return nil
+			return ""
 		}
-		if _, ok := current["storageInfoURL"].(string); ok {
-			return current
+		if template, _ := current[key].(string); template != "" {
+			return template
 		}
-		if _, ok := current["storagePlanURL"].(string); ok {
-			return current
-		}
-		if _, ok := current["quotaUpdateURL"].(string); ok {
-			return current
-		}
-		for _, value := range current {
-			if child, ok := value.(map[string]any); ok {
-				if found := walk(child, depth+1); found != nil {
+		for _, k := range slices.Sorted(maps.Keys(current)) {
+			if child, ok := current[k].(map[string]any); ok {
+				if found := walk(child, depth+1); found != "" {
 					return found
 				}
 			}
 		}
-		return nil
+		return ""
 	}
 	return walk(sd, 0)
 }
@@ -184,8 +191,7 @@ func ResolveStorageEndpoint(sd map[string]any, key, appleID, dsid, token string)
 	if key != "storageInfoURL" && key != "storagePlanURL" {
 		return "", &StorageError{Stage: "configuration"}
 	}
-	config := quotaConfig(sd)
-	template, _ := config[key].(string)
+	template := quotaTemplate(sd, key)
 	if template == "" && key == "storageInfoURL" {
 		// Older Windows/iCloud responses omit the quota map entirely. This is
 		// Apple's documented default quota service shape; the strict host check
@@ -254,14 +260,19 @@ func FetchStorageInfo(ctx context.Context, sd map[string]any, appleID, dsid, ads
 	if udid := request.Header.Get("X-Mme-Device-Id"); udid != "" {
 		request.Header.Set("X-Client-UDID", strings.ToLower(udid))
 	}
-	client := &http.Client{Timeout: 30 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	client, cleanup := newStorageHTTPClient()
+	defer cleanup()
 	response, err := client.Do(request)
 	if err != nil {
 		return nil, &StorageError{Stage: "transport"}
 	}
 	defer response.Body.Close()
 	if response.StatusCode != 200 {
-		return nil, &StorageError{Stage: "quota", HTTPStatus: response.StatusCode}
+		stage := "quota"
+		if !HasStorageInfoEndpoint(sd) {
+			stage = "quota-default"
+		}
+		return nil, &StorageError{Stage: stage, HTTPStatus: response.StatusCode}
 	}
 	body, err := io.ReadAll(io.LimitReader(response.Body, 2*1024*1024+1))
 	if err != nil || len(body) > 2*1024*1024 {

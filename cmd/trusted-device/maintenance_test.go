@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"os"
@@ -13,11 +14,11 @@ import (
 )
 
 type fakeMaintainedLogin struct {
-	challenge                      bool
-	account                        string
-	listErr                        error
-	saveErr                        error
-	registered, saved, clientCalls int
+	challenge                                 bool
+	account                                   string
+	listErr                                   error
+	saveErr                                   error
+	registered, saved, clientCalls, listCalls int
 }
 
 func (s *fakeMaintainedLogin) NeedsTwoFactor() bool { return s.challenge }
@@ -30,10 +31,14 @@ func (s *fakeMaintainedLogin) RegisterDevice(appleservices.DeviceRegistration) e
 	return nil
 }
 func (s *fakeMaintainedLogin) AccountDevices() ([]appleservices.AccountDevice, error) {
+	s.listCalls++
 	return []appleservices.AccountDevice{{Name: "test-installation"}}, s.listErr
 }
 func (s *fakeMaintainedLogin) SaveSession() error { s.saved++; return s.saveErr }
 func (s *fakeMaintainedLogin) RespondToSignIn(string, bool) error {
+	panic("maintenance must not approve requests")
+}
+func (s *fakeMaintainedLogin) RespondToAuthPush(int, string, bool) error {
 	panic("maintenance must not approve requests")
 }
 func (s *fakeMaintainedLogin) BeginAccountValidation() error                          { return nil }
@@ -142,6 +147,9 @@ func TestRuntimeAndStopAreBoundToProcess(t *testing.T) {
 	if json.Unmarshal(data, &loaded) != nil || !loaded.InstallationVisible || loaded.DeviceCount != 1 {
 		t.Fatal("runtime record invalid")
 	}
+	if loaded.Build.Revision == "" || loaded.Build.GoVersion == "" {
+		t.Fatal("runtime record omitted process build metadata")
+	}
 	if err := writeJSONFile(filepath.Join(dir, "stop-request.json"), map[string]int{"pid": 456}); err != nil {
 		t.Fatal(err)
 	}
@@ -153,5 +161,33 @@ func TestRuntimeAndStopAreBoundToProcess(t *testing.T) {
 	}
 	if !stopRequested(dir, 123) || stopRequested(dir, 123) {
 		t.Fatal("matching stop was not consumed exactly once")
+	}
+}
+
+type quotaCheckedLogin struct {
+	fakeMaintainedLogin
+	quotaErr   error
+	quotaCalls int
+}
+
+func (l *quotaCheckedLogin) StorageInfo(context.Context) (*appleservices.StorageInfo, error) {
+	l.quotaCalls++
+	return &appleservices.StorageInfo{}, l.quotaErr
+}
+
+func TestRenewalChecksICloudWhenDeviceTokenExpires(t *testing.T) {
+	for _, available := range []bool{true, false} {
+		login := &quotaCheckedLogin{fakeMaintainedLogin: fakeMaintainedLogin{account: "owner", listErr: &gsa.DeviceRequestError{HTTPStatus: 401}}}
+		if !available {
+			login.quotaErr = &icloud.StorageError{HTTPStatus: 401}
+		}
+		got, devices, err := renewSessionMode(func() (maintainedLogin, error) { return login, nil }, "owner", appleservices.DeviceRegistration{}, false)
+		if available {
+			if !errors.Is(err, errDeviceSessionExpired) || got != login || devices != nil || login.saved != 1 {
+				t.Fatal("live iCloud session was not retained independently of device access")
+			}
+		} else if err != login.quotaErr || got != nil || login.saved != 0 {
+			t.Fatal("rejected iCloud session was adopted")
+		}
 	}
 }

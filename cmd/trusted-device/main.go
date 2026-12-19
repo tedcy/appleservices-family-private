@@ -22,8 +22,12 @@ import (
 	"github.com/Laky-64/appleservices/aps"
 	"github.com/Laky-64/appleservices/gsa"
 	"github.com/Laky-64/appleservices/icloud"
+	"github.com/Laky-64/appleservices/internal/accountstate"
+	"github.com/Laky-64/appleservices/internal/backgroundexec"
 	"github.com/Laky-64/appleservices/internal/circle"
 	"github.com/Laky-64/appleservices/internal/control"
+	"github.com/Laky-64/appleservices/internal/hmesync"
+	"github.com/Laky-64/appleservices/internal/mailsetup"
 	"github.com/Laky-64/appleservices/nativeadi"
 )
 
@@ -33,7 +37,9 @@ func main() {
 		// account, a refused device identity, or a malformed request; the bare
 		// error code alone leaves the operator guessing.
 		var rejection *gsa.AuthenticationError
-		if errors.As(err, &rejection) {
+		if terminal := accountTerminalState(err); terminal != "" {
+			writeRuntimeDiagnostic(os.Stderr, time.Now(), "Login state="+terminal+" error="+renewalDiagnostic(err))
+		} else if errors.As(err, &rejection) {
 			fmt.Fprintln(os.Stderr, "trusted-device:", rejection.Explain())
 		} else {
 			fmt.Fprintln(os.Stderr, "trusted-device:", err)
@@ -59,10 +65,14 @@ func run() (runErr error) {
 	adiLibrary := flag.String("adi-dll", "./.cache/openbubbles-store/rust_lib_bluebubbles.dll", "verified OpenBubbles 1.18.800.0 native module path")
 	python := flag.String("python", "python", "64-bit Python executable for the native ADI bridge")
 	background := flag.Bool("background", false, "keep running with closed stdin; never approve requests or log generated codes")
-	refreshEvery := flag.Duration("refresh-every", 10*time.Minute, "refresh account authentication, registration and device status at this interval")
+	refreshEvery := flag.Duration("refresh-every", 2*time.Hour, "refresh account authentication, registration and device status at this interval")
 	controlAPI := flag.Bool("control-api", false, "enable authenticated local dashboard control")
 	guiAuth := flag.Bool("gui-auth", false, "complete initial SMS verification through the dashboard")
 	resumeSession := flag.Bool("resume-session", false, "restore the account-bound GSA and accepted iCloud sessions without a password")
+	useSavedPassword := flag.Bool("use-saved-password", false, "start a new login using the password saved for this account")
+	rememberPassword := flag.Bool("remember-password", false, "save a verified password with Windows user encryption for automatic reconnect")
+	forgetPassword := flag.Bool("forget-password", false, "remove the saved password after this successful login")
+	autoApprove := flag.Bool("auto-approve-signin", false, "automatically approve incoming Apple sign-in and account unlock requests")
 	flag.Parse()
 	if *background {
 		*controlAPI = true
@@ -160,26 +170,34 @@ func run() (runErr error) {
 		return nil
 	}
 	appleID, password := os.Getenv("APPLESERVICES_APPLEID"), os.Getenv("APPLESERVICES_PASSWORD")
-	if appleID == "" || (!*resumeSession && password == "") {
+	if appleID == "" || (!*resumeSession && !*useSavedPassword && password == "") {
 		return errors.New("APPLESERVICES_APPLEID and APPLESERVICES_PASSWORD are required")
 	}
 	os.Unsetenv("APPLESERVICES_APPLEID")
 	os.Unsetenv("APPLESERVICES_PASSWORD")
-	status := runtimeStatus{PID: os.Getpid(), Running: true, State: "starting"}
+	storedPassword := savedLoginPassword(store, appleID)
+	if *useSavedPassword {
+		if *resumeSession || password != "" {
+			return errors.New("saved-password login cannot be combined with session restore or a supplied password")
+		}
+		if storedPassword == "" {
+			return errors.New("no saved password is available for this account")
+		}
+		password = storedPassword
+	}
+	if *resumeSession && password == "" {
+		password = storedPassword
+	}
+	passwordRemembered := storedPassword != ""
+	storedPassword = ""
+	status := initialRuntimeStatus(os.Getpid(), passwordRemembered)
+	status.AutoApproveRequests = *autoApprove && !*listenOnly
 	if err := status.save(*dir); err != nil {
 		return err
 	}
+	writeRuntimeDiagnostic(os.Stderr, time.Now(), fmt.Sprintf("Worker starting build=%s modified=%t go=%s", status.Build.Revision, status.Build.Modified, status.Build.GoVersion))
 	defer func() {
-		status.Running, status.PushConnected = false, false
-		status.Authenticated = false
-		if status.State != "verification_required" {
-			if runErr != nil {
-				status.FailureStage, status.State = status.State, "failed"
-			} else {
-				status.State = "stopped"
-			}
-			status.VerificationRequired = false
-		}
+		status.finish(runErr)
 		if err := status.save(*dir); err != nil {
 			fmt.Fprintln(os.Stderr, err)
 		}
@@ -251,7 +269,8 @@ func run() (runErr error) {
 			return errors.New("could not resolve native ADI module path")
 		}
 		localADI, err = nativeadi.NewClient(nativeadi.Config{LibraryPath: library, ProfileDir: filepath.Join(*dir, "native-adi"),
-			Python: *python, Identifier: device.Identifier, Serial: serial, PushToken: push.State().Token})
+			Python: *python, Identifier: device.Identifier, Serial: serial, PushToken: push.State().Token,
+			Model: device.Model, BoardID: device.BoardID})
 		if err != nil {
 			return err
 		}
@@ -281,19 +300,84 @@ func run() (runErr error) {
 		}
 		return aps.CodeFromProcess(codeCtx, *codeProvider, codeRequest(device))
 	}
+	var lastAutoCodeMu sync.Mutex
+	var lastAutoCode string
+	var lastAutoCodeAt time.Time
+	uniqueGenerateCode := func(codeCtx context.Context) (string, error) {
+		lastAutoCodeMu.Lock()
+		defer lastAutoCodeMu.Unlock()
+		deadline := time.Now().Add(33 * time.Second)
+		for {
+			code, codeErr := generateCode(codeCtx)
+			if codeErr != nil {
+				return "", codeErr
+			}
+			trimmed := strings.TrimSpace(code)
+			if trimmed == "" || trimmed != lastAutoCode || time.Since(lastAutoCodeAt) >= 32*time.Second {
+				lastAutoCode = trimmed
+				lastAutoCodeAt = time.Now()
+				return code, nil
+			}
+			if time.Now().After(deadline) {
+				lastAutoCode = trimmed
+				lastAutoCodeAt = time.Now()
+				return code, nil
+			}
+			select {
+			case <-codeCtx.Done():
+				return "", codeCtx.Err()
+			case <-time.After(time.Second):
+			}
+		}
+	}
 	status.State = "signing_in"
 	if err := status.save(*dir); err != nil {
 		return err
 	}
-	var login *appleservices.Login
-	if *resumeSession {
-		accepted, loadErr := store.LoadAcceptedICloud()
-		if loadErr != nil {
-			return errors.New("saved login session cannot be restored; reconnect with the current password")
+	localAvailable := localADI != nil && !*listenOnly
+	renewalMethod := renewalVerificationMethod(*method, localAvailable)
+	localVerificationTried := false
+	verifyLocal := func(candidate *appleservices.Login, method string) error {
+		attempted, state, verificationErr := completeLocalVerification(method, localAvailable, candidate, func() (string, error) {
+			codeCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+			defer cancel()
+			return generateCode(codeCtx)
+		})
+		localVerificationTried = attempted
+		status.LocalVerification = state
+		if accountTerminalState(verificationErr) != "" {
+			return verificationErr
 		}
-		login, err = appleservices.ResumeLogin(appleID, store, accepted, options...)
+		if verificationErr != nil {
+			fmt.Fprintln(os.Stderr, "Local device verification requires manual completion; no automatic retry.")
+		}
+		return nil
+	}
+	startedAsResume := *resumeSession
+	verifiedOnStartup := false
+	var login *appleservices.Login
+	var reconnect reconnectGate
+	var checked *startupCheck
+	if *resumeSession {
+		login, checked, err = resumeWithReconnect(ctx,
+			func() (*appleservices.Login, error) {
+				return resumeSavedLogin(appleID, store, options...)
+			},
+			func() (*appleservices.Login, error) {
+				candidate, loginErr := appleservices.BeginLogin(appleservices.Credentials{AppleID: appleID, Password: password}, store, options...)
+				if loginErr == nil {
+					loginErr = verifyLocal(candidate, renewalMethod)
+					verifiedOnStartup = true
+				}
+				return candidate, loginErr
+			},
+			password, &reconnect)
+		*resumeSession = checked != nil
 	} else {
 		login, err = appleservices.BeginLogin(appleservices.Credentials{AppleID: appleID, Password: password}, store, options...)
+	}
+	if accountTerminalState(err) != "" {
+		return err
 	}
 	if ctx.Err() != nil {
 		return nil
@@ -302,6 +386,11 @@ func run() (runErr error) {
 		return err
 	}
 	input := bufio.NewReader(os.Stdin)
+	if !verifiedOnStartup {
+		if err := verifyLocal(login, *method); err != nil {
+			return err
+		}
+	}
 	if login.NeedsTwoFactor() && *method == "circle" {
 		if panel == nil || !*guiAuth {
 			return errors.New("Circle login requires the dashboard control API")
@@ -316,11 +405,8 @@ func run() (runErr error) {
 			status.State = "verification_required"
 			return errVerificationRequired
 		}
-		factor := appleservices.SMS
-		if *method == "trusted-device" {
-			factor = appleservices.TrustedDevice
-		}
-		if *method != "sms-existing" {
+		factor := initialVerificationFactor(*method)
+		if *method != "sms-existing" && !localVerificationTried {
 			if err := login.RequestCode(factor); err != nil {
 				return err
 			}
@@ -346,33 +432,12 @@ func run() (runErr error) {
 					if command.Context.Err() != nil {
 						continue
 					}
-					result := control.Result{}
-					switch command.Action.Action {
-					case "resend-sms":
-						if time.Since(lastSent) < time.Minute {
-							result.Message = "请间隔一分钟再重发短信"
-						} else if login.RequestCode(factor) != nil {
-							result.Message = "短信发送失败，请稍后重试"
-						} else {
-							lastSent = time.Now()
-							result.OK = true
-							result.Message = "短信已发送"
-						}
-					case "submit-sms":
-						// The reason Apple gives is the only thing that
-						// separates an expired code from a rejected one, so it
-						// is reported instead of a fixed message.
-						if err := login.SubmitCode(factor, command.Code); err != nil {
-							result.Message = "验证码未被接受：" + err.Error()
-						} else {
-							result.OK = true
-							result.Message = "验证码已验证，正在完成登录"
-							verified = true
-						}
-					default:
-						result.Message = "请先完成短信验证"
-					}
+					result, completed, restriction := pendingVerificationAction(login, factor, command.Action.Action, command.Code, &lastSent, time.Now())
+					verified = completed
 					command.Reply <- result
+					if restriction != nil {
+						return restriction
+					}
 				}
 				if stopRequested(*dir, status.PID) {
 					return nil
@@ -410,23 +475,63 @@ func run() (runErr error) {
 			return err
 		}
 	}
+	persistPassword := func() error {
+		if *forgetPassword {
+			if err := store.ForgetLoginPassword(); err != nil {
+				return errors.New("could not remove protected login credential")
+			}
+			passwordRemembered = false
+			status.PasswordRemembered = false
+			return nil
+		}
+		if (*rememberPassword || passwordRemembered) && password != "" {
+			protected, ok := any(store).(loginPasswordStore)
+			if !ok || protected.SaveLoginPassword(appleID, password) != nil {
+				return errors.New("could not save Windows protected login credential")
+			}
+			passwordRemembered = true
+			status.PasswordRemembered = true
+		}
+		return nil
+	}
 	client, err := login.Client()
+	if accountTerminalState(err) != "" {
+		return err
+	}
 	if ctx.Err() != nil {
 		return nil
 	}
 	if err != nil {
+		// GSA/2FA may already have written a verified account-bound checkpoint
+		// before an unactivated iCloud account fails delegate exchange.
+		_ = persistPassword()
 		return err
 	}
 	var active maintainedLogin = login
+	var startupQuota *appleservices.StorageInfo
+	if checked != nil {
+		startupQuota = checked.quota
+	}
 	accountID := client.ADSID
 	circles := newCircleManager(accountID, client.DSID)
 	if ctx.Err() != nil {
 		return nil
 	}
-	fmt.Println("Apple accepted the registration request. Waiting for real AuthKit delivery; trusted-device reception is not yet verified.")
-	devices, err := active.AccountDevices()
+	var devices []appleservices.AccountDevice
+	if checked != nil {
+		devices, err = checked.devices, checked.deviceErr
+	} else {
+		fmt.Println("Apple accepted the registration request. Waiting for real AuthKit delivery; trusted-device reception is not yet verified.")
+		devices, err = readFreshDevices(active)
+	}
+	if accountTerminalState(err) != "" {
+		return err
+	}
 	if ctx.Err() != nil {
 		return nil
+	}
+	if checked != nil && checked.fallbackErr != nil {
+		writeRuntimeDiagnostic(os.Stderr, time.Now(), "Startup password fallback failed: "+renewalDiagnostic(checked.fallbackErr))
 	}
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "Could not verify account device status:", err)
@@ -447,13 +552,42 @@ func run() (runErr error) {
 	if err := active.SaveSession(); err != nil {
 		return err
 	}
+	if err := persistPassword(); err != nil {
+		return err
+	}
+	deviceManagementExpired := deviceAuthenticationExpired(err)
+	if !deviceManagementExpired {
+		reconnect.blocked = false
+	}
+	if startedAsResume && !deviceManagementExpired {
+		// A missing, corrupt or mismatched Store checkpoint is not permission
+		// to start a separate Store login when iCloud resumes.
+		_, storeErr := login.RestoreStorePurchaseSession(ctx)
+		if storeErr == nil && passwordRemembered && login.StorePurchaseSessionNeedsReauthentication() {
+			_, storeErr = login.CheckSkillStoragePurchaseSession(ctx, func() (string, error) {
+				codeCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+				defer cancel()
+				return generateCode(codeCtx)
+			})
+		}
+		if accountTerminalState(storeErr) != "" {
+			return storeErr
+		}
+		if storeErr != nil {
+			fmt.Fprintln(os.Stderr, "Saved Store session needs a new check or reconnect; iCloud login is still available.")
+		}
+	}
 	status.Authenticated, status.State = true, "online"
 	if err != nil {
 		status.State = "device_query_failed"
+		if deviceManagementExpired {
+			status.State = "device_identity_refresh_required"
+		}
 	}
 	status.LastRefreshAt = time.Now().UTC()
 	if panel != nil {
-		panel.SetReady(!*listenOnly)
+		panel.SetReady(!*listenOnly && !deviceManagementExpired)
+		panel.SetStoreSessionReady(login.StorePurchaseSessionReady())
 	}
 	if err := status.save(*dir); err != nil {
 		return err
@@ -470,6 +604,7 @@ func run() (runErr error) {
 	var pendingMu sync.Mutex
 	var pending string
 	var pendingKind string
+	var pendingCommand int
 	sendCircle := func(event aps.Event, response circle.Response) error {
 		sender, ok := active.(interface {
 			RespondToCircle(appleservices.CircleReply) error
@@ -517,70 +652,394 @@ func run() (runErr error) {
 			}
 		}()
 	}
-	refresh := time.NewTicker(*refreshEvery)
+	firstRefreshDelay := firstRenewalDelay(*refreshEvery, *dir, accountID)
+	refresh := time.NewTicker(firstRefreshDelay)
 	defer refresh.Stop()
-	beginRenewal := func() (maintainedLogin, error) {
-		if *resumeSession {
-			accepted, err := store.LoadAcceptedICloud()
-			if err != nil {
-				return nil, err
-			}
-			return appleservices.ResumeLogin(appleID, store, accepted, options...)
-		}
-		return appleservices.BeginLogin(appleservices.Credentials{AppleID: appleID, Password: password}, store, options...)
+	refreshStaggered := firstRefreshDelay != *refreshEvery
+	var renewalRecovery renewalRetry
+	defer renewalRecovery.stop()
+	if startupErr := startupRecoveryError(checked, deviceManagementExpired, reconnect.blocked, password); startupErr != nil {
+		renewalRecovery.afterFailure(startupErr)
+		writeRuntimeDiagnostic(os.Stderr, time.Now(), "Scheduled automatic recovery after transient startup login failure.")
 	}
-	renew := func() control.Result {
-		renewed, devices, err := renewSessionMode(beginRenewal, accountID, registration, !*resumeSession)
-		if err != nil {
+	var renewalPending *appleservices.Login
+	renewalFactor := initialVerificationFactor(renewalMethod)
+	var renewalLastSent time.Time
+	prepareRenewal := func(candidate *appleservices.Login) error {
+		if err := verifyLocal(candidate, renewalMethod); err != nil {
+			return err
+		}
+		if !candidate.NeedsTwoFactor() {
+			return nil
+		}
+		renewalPending = candidate
+		renewalLastSent = time.Now()
+		if !localVerificationTried && renewalMethod != "sms-existing" {
+			if err := candidate.RequestCode(renewalFactor); err != nil {
+				if accountTerminalState(err) != "" {
+					return err
+				}
+				status.LocalVerification = localVerificationRequestFailed
+			}
+		}
+		return nil
+	}
+	beginRenewal := func() (maintainedLogin, error) {
+		if renewalPending != nil {
+			candidate := renewalPending
+			renewalPending = nil // a failed adoption must not replay registration
+			return candidate, nil
+		}
+		if *resumeSession || passwordRemembered || reconnect.blocked {
+			return resumeSavedLogin(appleID, store, options...)
+		}
+		// Opting out of password storage does not expire a live session.
+		return active, nil
+	}
+	restrictAccount := func(terminal string, err error) control.Result {
+		renewalRecovery.stop()
+		refresh.Stop()
+		reconnect.blocked = true
+		renewalPending = nil
+		status.State = terminal
+		status.Authenticated, status.VerificationRequired = false, false
+		if panel != nil {
+			panel.SetReady(false)
+			panel.SetStoreSessionReady(false)
+			panel.SetPending(nil)
+		}
+		writeRuntimeDiagnostic(os.Stderr, time.Now(), "Renewal state="+terminal+" error="+renewalDiagnostic(err))
+		if saveErr := status.save(*dir); saveErr != nil {
+			fmt.Fprintln(os.Stderr, saveErr)
+		}
+		return restrictionResult(terminal)
+	}
+	renewSessionFor := func(mode renewalMode) control.Result {
+		if status.VerificationRequired {
+			return control.Result{Stage: "verification-required", Message: "需要完成账号验证或重新连接，后台不会自动重复申请验证码"}
+		}
+		if renewalPending != nil {
+			if mode == checkSessionOnly {
+				return control.Result{Stage: "verification-required", Message: "等待完成账号验证"}
+			}
+			mode = adoptVerifiedLogin
+		}
+		status.LocalVerification = localVerificationNotAttempted
+		renewed, devices, err := renewWithReconnect(beginRenewal, func() (maintainedLogin, error) {
+			writeRuntimeDiagnostic(os.Stderr, time.Now(), "Renewal password fallback triggered by "+reconnect.fallbackReason)
+			candidate, loginErr := appleservices.BeginLogin(appleservices.Credentials{AppleID: appleID, Password: password}, store, options...)
+			if loginErr == nil {
+				loginErr = prepareRenewal(candidate)
+			}
+			return candidate, loginErr
+		}, accountID, registration, mode, password, &reconnect)
+		deviceExpired := errors.Is(err, errDeviceSessionExpired)
+		if err != nil && !deviceExpired {
+			previousState := status.State
+			if terminal := accountTerminalState(err); terminal != "" {
+				return restrictAccount(terminal, err)
+			}
 			status.State = "refresh_failed"
-			if errors.Is(err, errVerificationRequired) {
-				status.State, status.VerificationRequired = "verification_required", true
+			renewalRecovery.afterFailure(err)
+			if errors.Is(err, errVerificationRequired) || reconnect.blocked || reconnect.recovering || sessionAuthenticationRejected(err) {
+				// A failed password fallback may have no challenge to submit.
+				// Keep checking the saved session on the normal renewal tick.
+				status.State, status.VerificationRequired = "reconnect_required", false
+				status.Authenticated = false
+				if renewalRecovery.channel() != nil {
+					status.State = "auto_reconnecting"
+				}
+				if renewalPending != nil && renewalPending.NeedsTwoFactor() {
+					renewalRecovery.stop()
+					status.VerificationRequired = true
+					status.State = "awaiting_device_code"
+					if renewalFactor == appleservices.SMS {
+						status.State = "awaiting_sms"
+					}
+				}
+				if panel != nil {
+					panel.SetReady(false)
+				}
+			}
+			if previousState != status.State {
+				// Log the error class only. Apple response bodies may contain account data.
+				writeRuntimeDiagnostic(os.Stderr, time.Now(), fmt.Sprintf("Renewal state=%s error=%s", status.State, renewalDiagnostic(err)))
 			}
 			status.save(*dir)
+			if status.State == "auto_reconnecting" {
+				return control.Result{Stage: "auto-reconnecting", Message: "正在自动重新登录"}
+			}
 			return control.Result{Message: "续登录失败，请检查登录状态"}
 		}
+		if previousLogin, ok := active.(*appleservices.Login); ok {
+			if renewedLogin, ok := renewed.(*appleservices.Login); ok {
+				renewedLogin.InheritStorePurchaseSession(previousLogin)
+			}
+		}
+		deviceManagementExpired = deviceExpired
 		active = renewed
+		renewalPending = nil
+		status.VerificationRequired = false
+		renewalRecovery.stop()
+		if panel != nil {
+			panel.SetReady(!*listenOnly && !deviceExpired)
+			ready, ok := active.(interface{ StorePurchaseSessionReady() bool })
+			panel.SetStoreSessionReady(ok && ready.StorePurchaseSessionReady())
+		}
 		status.State, status.Authenticated = "online", true
 		status.LastRefreshAt = time.Now().UTC()
 		status.RefreshCount++
-		status.setDevices(devices, *name)
+		if deviceExpired {
+			status.State = "device_identity_refresh_required"
+			status.DeviceCount, status.InstallationVisible = 0, false
+		} else {
+			status.setDevices(devices, *name)
+		}
 		if panel != nil {
 			panel.SetDevices(panelDevices(devices, *name))
 		}
 		if err := status.save(*dir); err != nil {
 			return control.Result{Message: "无法保存登录状态"}
 		}
+		if deviceExpired {
+			return control.Result{OK: true, Stage: status.State, Message: "iCloud 登录有效，设备管理需重新验证"}
+		}
 		return control.Result{OK: true, Message: "登录已续期，设备列表已更新"}
 	}
+	renew := func() control.Result { return renewSessionFor(renewNormally) }
 	var hmeClient *icloud.HideMyEmailClient
+	securityAnswers := accountSecurityAnswers{store: store, appleID: appleID}
 	var accountManagementClient *icloud.AppleAccountClient
 	pendingHMECandidate := ""
 	pendingReachableEmail := ""
-	loadHME := func(actionCtx context.Context) (*icloud.HideMyEmailInfo, error) {
-		if err := requireHMEFamilyMember(*dir, time.Now().UTC()); err != nil {
-			return nil, err
-		}
+	// Reading and exporting a verified session is independent of the local
+	// subscription gate used for Hide My Email feature operations.
+	loadSyncHME := func(actionCtx context.Context) (*icloud.HideMyEmailInfo, error) {
 		if hmeClient == nil {
 			var clientErr error
 			hmeClient, clientErr = icloud.NewHideMyEmailClient(*dir, appleID)
 			if clientErr != nil {
 				return nil, clientErr
 			}
+			hmeClient.SetSecurityQuestionsProvider(securityAnswers)
 		}
-		info, err := hmeClient.List(actionCtx)
-		if !errors.Is(err, icloud.ErrHMEAuthenticationRequired) {
-			return info, err
-		}
-		if err := hmeClient.Authenticate(actionCtx, password, generateCode); err != nil {
+		return loadSyncHMESession(actionCtx, hmeClient, password, uniqueGenerateCode)
+	}
+	loadHME := func(actionCtx context.Context) (*icloud.HideMyEmailInfo, error) {
+		if err := requireHMEAccess(actionCtx, *dir, active); err != nil {
 			return nil, err
 		}
-		return hmeClient.List(actionCtx)
+		return loadSyncHME(actionCtx)
 	}
-	performAction := func(actionCtx context.Context, action, visibleRequestID, commandCode, commandLabel, commandNote string) control.Result {
+	autoHMEForward := make(chan struct{}, 1)
+	autoAppPassword := make(chan struct{}, 1)
+	performAction := func(actionCtx context.Context, action, visibleRequestID, commandCode, commandLabel, commandNote string, answers []icloud.SecurityQuestionAnswer, birthday string) control.Result {
+		if action == "proxy-reload" {
+			if strings.TrimSpace(commandNote) == "" {
+				_ = os.Unsetenv("APPLESERVICES_SOCKS_PROXY")
+			} else {
+				_ = os.Setenv("APPLESERVICES_SOCKS_PROXY", strings.TrimSpace(commandNote))
+			}
+			return control.Result{OK: true, Message: "代理配置已热更新"}
+		}
+		if deviceManagementExpired {
+			switch action {
+			case "code", "allow", "deny", "submit-pairing":
+				return control.Result{Stage: status.State, Message: "请重新登录以验证设备管理"}
+			}
+		}
+		if action == "hme-server-web-recover" {
+			var payload hmesync.WebRecoveryPayload
+			if json.Unmarshal([]byte(commandLabel), &payload) != nil || payload.SourceID != hmesync.SourceID(appleID) {
+				return control.Result{Stage: "web-recovery-binding", Message: "Cookie 恢复账号绑定无效"}
+			}
+			if _, err := hmesync.Endpoint(commandNote); err != nil {
+				return control.Result{Message: err.Error()}
+			}
+			queryCtx, done := context.WithTimeout(actionCtx, 170*time.Second)
+			defer done()
+			if _, err := loadSyncHME(queryCtx); err != nil {
+				writeRuntimeDiagnostic(os.Stderr, time.Now(), "Web recovery session failed: "+syncHMESessionSafeDetail(err))
+				stage := "web-recovery-failed"
+				if errors.Is(err, icloud.ErrHMEAuthenticationRequired) || errors.Is(err, icloud.ErrHMEWebRepairRequired) || errors.Is(err, icloud.ErrHMEVerificationRequired) {
+					stage = "web-verification-required"
+				}
+				return control.Result{Stage: stage, Message: "本机 iCloud 网页会话尚未通过验证：" + syncHMESessionSafeDetail(err)}
+			}
+			cookies, host, err := hmeClient.ExportServerCookies()
+			if err != nil {
+				return control.Result{Stage: "web-recovery-failed", Message: "本机 Web 会话暂不可同步"}
+			}
+			defer clear(cookies)
+			payload.AppleID = appleID
+			payload.Host = host
+			payload.Cookies = cookies
+			result, err := hmesync.RefreshWebSession(queryCtx, commandNote, commandCode, payload)
+			if err != nil {
+				return control.Result{Stage: "web-recovery-failed", Message: err.Error()}
+			}
+			return control.Result{OK: true, Stage: "web-recovered", Message: "服务器 Web 会话已恢复", ServerLogin: result}
+		}
+		if action == "hme-server-login" || action == "hme-server-login-device" {
+			queryCtx, done := context.WithTimeout(actionCtx, 170*time.Second)
+			defer done()
+			var result *hmesync.LoginResult
+			var err error
+			if action == "hme-server-login-device" {
+				result, err = hmesync.VerifyDeviceCode(queryCtx, commandNote, commandCode, appleID, commandLabel, visibleRequestID)
+			} else {
+				result, err = hmesync.Login(queryCtx, commandNote, commandCode, appleID, password, commandLabel, visibleRequestID, uniqueGenerateCode)
+			}
+			if err != nil {
+				return control.Result{Message: err.Error(), Stage: "hme-server-login"}
+			}
+			if result.State == "otp_required" {
+				message := "Apple 要求补充验证码，请输入受信任设备上显示的六位验证码"
+				if result.DeviceCodeSupported {
+					message = "请选择验证码来源并输入六位验证码"
+				} else if result.Verification == "sms" {
+					message = "当前服务器只支持短信验证；使用 iPhone 或 Mac 验证码需更新服务器"
+				}
+				return control.Result{Message: message, Stage: "hme-server-login", ServerLogin: result}
+			}
+			return control.Result{OK: true, Message: "Web、IMAP 和 Apple 新通道均已就绪", Stage: "hme-server-login", ServerLogin: result}
+		}
+		if action == "hme-server-sync" {
+			if _, err := hmesync.Endpoint(commandNote); err != nil {
+				return control.Result{Message: err.Error(), Stage: "hme-server-sync"}
+			}
+			queryCtx, done := context.WithTimeout(actionCtx, 170*time.Second)
+			defer done()
+			info, err := loadSyncHME(queryCtx)
+			if err != nil {
+				writeRuntimeDiagnostic(os.Stderr, time.Now(), "Server sync web session failed: "+syncHMESessionSafeDetail(err))
+				return control.Result{Message: syncHMESessionFailureMessage(err), Stage: "hme-server-sync"}
+			}
+			if target := ownICloudForwardTarget(info); target != "" && len(info.Aliases) > 0 && !hmeForwardMatches(info, target) {
+				if updated, fwdErr := ensureHMEICloudForward(queryCtx, *dir, appleID, hmeClient, info); fwdErr == nil && updated != nil {
+					info = updated
+				}
+			}
+			mailbox, err := serverSyncMailbox(info)
+			if err != nil {
+				return control.Result{Message: err.Error(), Stage: "hme-server-sync"}
+			}
+			record, err := store.LoadAppPassword(appleID)
+			if err != nil || record == nil {
+				return control.Result{Message: "请先配置并加密保存本账号的应用专用密码", Stage: "hme-server-sync"}
+			}
+			cookies, host, err := hmeClient.ExportServerCookies()
+			if err != nil {
+				return control.Result{Message: err.Error(), Stage: "hme-server-sync"}
+			}
+			name := strings.TrimSpace(commandLabel)
+			if name == "" {
+				name = appleID
+			}
+			if len(name) > 64 {
+				name = mailbox
+			}
+			payload := hmesync.Payload{Version: 1, SourceID: hmesync.SourceID(appleID), AppleID: appleID, Name: name, ICloudEmail: mailbox, Host: host, Cookies: cookies, AppPassword: record.Password}
+			id, err := hmesync.Import(queryCtx, commandNote, commandCode, payload)
+			var rotatedRes control.Result
+			if errors.Is(err, hmesync.ErrSyncVerificationFailed) && (record.CreatedAt.IsZero() || time.Since(record.CreatedAt) > 5*time.Minute) {
+				var rotated *appPasswordRecord
+				rotated, rotatedRes = rotateAppPassword(queryCtx, *dir, appleID, password, store, func() (appPasswordPortal, error) {
+					portal, portalErr := icloud.NewAppleAccountClientWithStore(*dir, appleID)
+					if portalErr == nil {
+						portal.SetSecurityQuestionsProvider(securityAnswers)
+					}
+					return portal, portalErr
+				}, uniqueGenerateCode)
+				if rotated == nil {
+					rotatedRes.Stage = "hme-server-sync"
+					return rotatedRes
+				}
+				// Allow Apple's directory a brief propagation window before the remote
+				// server verifies the newly created app-specific password over IMAP.
+				select {
+				case <-queryCtx.Done():
+					return control.Result{Message: "同步已取消", Stage: "hme-server-sync", AppPassword: rotatedRes.AppPassword}
+				case <-time.After(4 * time.Second):
+				}
+				payload.AppPassword = rotated.Password
+				id, err = hmesync.Import(queryCtx, commandNote, commandCode, payload)
+			}
+			if err != nil {
+				var vf *hmesync.VerificationFailureError
+				if errors.As(err, &vf) && vf.Code != "" {
+					fmt.Fprintf(os.Stderr, "Server sync 422 code=%s mailbox=%s host=%s\n", vf.Code, mailbox, host)
+				}
+				return control.Result{Message: err.Error(), Stage: "hme-server-sync", AppPassword: rotatedRes.AppPassword}
+			}
+			return control.Result{OK: true, Message: "服务器已导入账号，隐藏邮箱和 IMAP 均已验证 · " + id, Stage: "hme-server-sync", AppPassword: rotatedRes.AppPassword}
+		}
+		if action == "app-password-rotate" {
+			queryCtx, done := context.WithTimeout(actionCtx, 165*time.Second)
+			defer done()
+			_, rotatedRes := rotateAppPasswordWithLabel(queryCtx, *dir, appleID, password, commandLabel, store, func() (appPasswordPortal, error) {
+				portal, err := icloud.NewAppleAccountClientWithStore(*dir, appleID)
+				if err == nil {
+					portal.SetSecurityQuestionsProvider(securityAnswers)
+				}
+				return portal, err
+			}, uniqueGenerateCode)
+			return rotatedRes
+		}
+		if action == "app-password-ensure" || action == "app-password-save" || action == "app-password-auto" {
+			manual := ""
+			if action == "app-password-save" {
+				manual = strings.TrimSpace(commandCode)
+				if manual == "" {
+					return control.Result{Message: "请输入应用专用密码", Stage: "app-password-format"}
+				}
+			}
+			var automaticEligibility func(context.Context) (bool, error)
+			if action == "app-password-auto" {
+				quota := startupQuota
+				startupQuota = nil
+				automaticEligibility = func(checkCtx context.Context) (bool, error) {
+					return automaticAppPasswordEligible(checkCtx, *dir, active, quota)
+				}
+			}
+			return appPasswordAction(actionCtx, *dir, appleID, password, manual, store, automaticEligibility, func() (appPasswordPortal, error) {
+				portal, err := icloud.NewAppleAccountClientWithStore(*dir, appleID)
+				if err == nil {
+					portal.SetSecurityQuestionsProvider(securityAnswers)
+				}
+				return portal, err
+			}, uniqueGenerateCode)
+		}
+		if action == "security-resume" {
+			if err := securityAnswers.resume(); err != nil {
+				return control.Result{Message: err.Error(), Stage: "security-questions"}
+			}
+			return control.Result{OK: true, Message: "已允许再次检查安全验证", Stage: "security-questions"}
+		}
+		if action == "security-save" || action == "security-clear" {
+			if err := securityAnswers.updateWithBirthday(answers, birthday, action == "security-clear"); err != nil {
+				return control.Result{Message: err.Error(), Stage: "security-questions"}
+			}
+			return control.Result{OK: true, Message: "安全验证资料已使用 Windows 本机加密更新", Stage: "security-questions"}
+		}
+		if action == "mail-check" || action == "mail-ensure" {
+			mailClient, mailErr := icloud.NewPrimaryMailClient(*dir, appleID)
+			if mailErr != nil {
+				return control.Result{Message: "无法初始化 iCloud 邮箱客户端", Stage: "primary-mail"}
+			}
+			mailClient.SetSecurityQuestionsProvider(securityAnswers)
+			return primaryMailAction(actionCtx, *dir, appleID, password, generateCode, action == "mail-check", mailClient)
+		}
+		defer func() {
+			if panel != nil {
+				ready, ok := active.(interface{ StorePurchaseSessionReady() bool })
+				panel.SetStoreSessionReady(ok && ready.StorePurchaseSessionReady())
+			}
+		}()
 		if action == "hme-accept-terms" {
 			queryCtx, done := context.WithTimeout(actionCtx, 115*time.Second)
 			defer done()
-			if err := requireHMEFamilyMember(*dir, time.Now().UTC()); err != nil {
+			if err := requireHMEAccess(actionCtx, *dir, active); err != nil {
 				return control.Result{Message: "当前账号不满足隐藏邮件地址家庭条件：" + err.Error(), Stage: "hme-family"}
 			}
 			var clientErr error
@@ -588,6 +1047,7 @@ func run() (runErr error) {
 			if clientErr != nil {
 				return control.Result{Message: "无法初始化隐藏邮件地址客户端", Stage: "hme-session"}
 			}
+			hmeClient.SetSecurityQuestionsProvider(securityAnswers)
 			err := hmeClient.AcceptPendingTerms(queryCtx)
 			if errors.Is(err, icloud.ErrHMEWebRepairSessionUnavailable) {
 				err = hmeClient.AuthenticateAndAcceptTerms(queryCtx, password, generateCode)
@@ -620,8 +1080,8 @@ func run() (runErr error) {
 				return control.Result{Message: "标签、备忘录或邮箱地址过长", Stage: "hme-validation"}
 			}
 			switch action {
-			case "hme-list":
-				return control.Result{OK: true, Message: "已读取当前子号的隐藏邮件地址", Stage: "hme-list", HideMyEmail: info}
+			case "hme-list", "hme-auto-forward":
+				return automaticHMEForwardResult(queryCtx, *dir, appleID, hmeClient, info, "已读取隐藏邮件地址", "hme-list")
 			case "hme-generate":
 				candidate, generateErr := hmeClient.Generate(queryCtx, "zh-cn")
 				if generateErr != nil {
@@ -642,7 +1102,7 @@ func run() (runErr error) {
 					stopReadback()
 					if readbackErr == nil && reservedAliasPresent(readback, pendingHMECandidate, label, note) {
 						pendingHMECandidate = ""
-						return control.Result{OK: true, Message: "隐藏邮件地址已创建；Apple 创建响应异常，但已通过实时列表回读确认", Stage: "hme-reserve-reconciled", HideMyEmail: readback}
+						return automaticHMEForwardResult(queryCtx, *dir, appleID, hmeClient, readback, "隐藏邮件地址已创建并通过实时列表回读", "hme-reserve-reconciled")
 					}
 					return control.Result{Message: "候选地址未确认创建；请刷新列表后核对，不要重复提交", Stage: "hme-reserve"}
 				}
@@ -658,6 +1118,9 @@ func run() (runErr error) {
 				if readbackErr != nil || readback == nil || !strings.EqualFold(strings.TrimSpace(readback.SelectedForward), alias) {
 					return control.Result{Message: "Apple 已接收更新，但默认转发邮箱尚未通过回读确认；请勿重复提交", Stage: "hme-forward-readback"}
 				}
+				if err := writeJSONFile(filepath.Join(*dir, "hme-forward.json"), hmeForwardState{AppleID: appleID, Target: alias, Done: true}); err != nil {
+					return control.Result{OK: true, Message: "转发已更新，但手动设置未能保存到本机，请重新核对", Stage: "hme-forward-pending", HideMyEmail: readback}
+				}
 				return control.Result{OK: true, Message: "默认转发邮箱已更新，并通过 Apple 实时列表回读", Stage: "hme-forward-completed", HideMyEmail: readback}
 			case "hme-reachable-start":
 				if alias == "" || !strings.Contains(alias, "@") {
@@ -668,7 +1131,12 @@ func run() (runErr error) {
 				if clientErr != nil {
 					return control.Result{Message: "无法初始化 Apple 账户管理会话", Stage: "hme-reachable-session"}
 				}
+				accountManagementClient.SetSecurityQuestionsProvider(securityAnswers)
 				if clientErr = accountManagementClient.Resume(queryCtx); clientErr != nil {
+					if !errors.Is(clientErr, icloud.ErrAccountManagementAuthenticationRequired) || queryCtx.Err() != nil {
+						accountManagementClient = nil
+						return control.Result{Message: "账户管理会话暂时无法核验，未重新登录", Stage: "hme-reachable-session"}
+					}
 					if password == "" {
 						accountManagementClient = nil
 						return control.Result{Message: "没有可复用的 Apple 账户管理会话；请带密码重新连接当前子号一次", Stage: "reconnect-required"}
@@ -755,6 +1223,9 @@ func run() (runErr error) {
 				return control.Result{Message: "操作已提交，但列表回读未完成；请勿重复操作", Stage: "hme-readback"}
 			}
 			messages := map[string]string{"hme-reserve": "隐藏邮件地址已创建并通过列表回读", "hme-update": "标签和备忘录已更新", "hme-deactivate": "隐藏邮件地址已停用", "hme-reactivate": "隐藏邮件地址已恢复", "hme-delete": "隐藏邮件地址已永久删除"}
+			if action == "hme-reserve" {
+				return automaticHMEForwardResult(queryCtx, *dir, appleID, hmeClient, info, messages[action], action+"-completed")
+			}
 			return control.Result{OK: true, Message: messages[action], Stage: action + "-completed", HideMyEmail: info}
 		}
 		if action == "storage-preview" {
@@ -803,14 +1274,14 @@ func run() (runErr error) {
 		}
 		if action == "storage-skill-auth-local" {
 			checker, ok := active.(interface {
-				CheckSkillStoragePurchaseSession(context.Context, func() (string, error)) (*icloud.StoreAuthenticationInfo, error)
+				RefreshSkillStoragePurchaseSession(context.Context, func() (string, error)) (*icloud.StoreAuthenticationInfo, error)
 			})
 			if !ok {
 				return control.Result{Message: "后台版本不支持匹配 Store bag 的认证", Stage: "worker"}
 			}
 			queryCtx, done := context.WithTimeout(actionCtx, 3*time.Minute)
 			defer done()
-			info, err := checker.CheckSkillStoragePurchaseSession(queryCtx, func() (string, error) {
+			info, err := checker.RefreshSkillStoragePurchaseSession(queryCtx, func() (string, error) {
 				return generateCode(queryCtx)
 			})
 			if err != nil {
@@ -821,7 +1292,7 @@ func run() (runErr error) {
 				}
 				return result
 			}
-			return control.Result{OK: true, Message: "匹配 Store bag 的认证已通过；未提交购买", StoreAuthentication: info}
+			return control.Result{OK: true, Message: "购买会话已重新认证；未提交购买", StoreAuthentication: info}
 		}
 		if action == "storage-skill-auth-file" {
 			checker, ok := active.(interface {
@@ -845,6 +1316,82 @@ func run() (runErr error) {
 			}
 			return control.Result{OK: true, Message: "实时验证码已在同一 Store 会话中通过；未提交购买", StoreAuthentication: info}
 		}
+
+		if action == "itunes-check-us" || action == "itunes-onboard-us" {
+			onboarder, ok := active.(usStoreOnboarder)
+			if !ok {
+				return control.Result{Message: "请重新连接账号加载美区 iTunes 开通协议", Stage: "worker-upgrade-required"}
+			}
+			res := itunesOnboardingAction(actionCtx, *dir, appleID, commandNote, action == "itunes-check-us", onboarder, func() (string, error) { return generateCode(actionCtx) })
+			if action == "itunes-onboard-us" && res.OK && res.Stage == "itunes-onboard-completed" && status.State == "refresh_failed" {
+				renew()
+			}
+			return res
+		}
+
+		if action == "gift-prepare" || action == "gift-redeem" {
+			redeemer, ok := active.(giftCardRedeemer)
+			if !ok {
+				return control.Result{Message: "请重新连接账号加载兑换协议", Stage: "worker-upgrade-required"}
+			}
+			queryCtx, done := context.WithTimeout(actionCtx, 170*time.Second)
+			defer done()
+			var info *icloud.GiftCardInfo
+			var err error
+			if action == "gift-prepare" {
+				info, err = redeemer.PrepareGiftCard(queryCtx, func() (string, error) { return generateCode(queryCtx) })
+			} else {
+				info, err = redeemPreparedGiftCard(queryCtx, redeemer, visibleRequestID, commandCode, func() (string, error) { return generateCode(queryCtx) })
+			}
+			result := control.Result{GiftCard: info, Stage: "gift-result", Message: "兑换未确认，请核对官方账户余额；不会自动重试"}
+			if info != nil && info.State == "not-submitted" {
+				result.Message = "兑换检查未通过，尚未提交兑换"
+			}
+			if err != nil {
+				var failure *icloud.StorageError
+				if errors.As(err, &failure) {
+					result.Stage = failure.Stage
+					result.HTTPStatus = failure.HTTPStatus
+				}
+				return result
+			}
+			if info != nil {
+				result.AppleCode = info.AppleCode
+				switch info.State {
+				case "prepared":
+					result.OK = true
+					result.Message = "兑换会话和账号已核验；尚未提交兑换"
+				case "completed":
+					result.OK = true
+					result.Message = "Apple 已确认礼品卡入账，已返回入账金额与余额"
+				case "rejected":
+					result.Message = "Apple 未接受此次兑换，请核对兑换码及官方余额；不会自动重试"
+				case "confirmation-required":
+					result.Message = "Apple 要求额外处理，请使用官方客户端核对；程序不会继续确认或开通其他订阅"
+				}
+			}
+			return result
+		}
+		if action == "storage-purchase-prepare-us" {
+			preparer, ok := active.(interface {
+				PrepareSkillStoragePurchase(context.Context, appleservices.PurchaseTarget, func() (string, error)) (*appleservices.StoragePurchasePreparation, error)
+			})
+			if !ok {
+				return control.Result{Message: "请重新连接账号，加载支持购买预检查的后台", Stage: "worker-upgrade-required"}
+			}
+			queryCtx, done := context.WithTimeout(actionCtx, 3*time.Minute)
+			defer done()
+			target := appleservices.PurchaseTarget{Bytes: 50 * 1024 * 1024 * 1024, PriceMinor: 99, Currency: "USD", Period: "month"}
+			prepared, err := preparer.PrepareSkillStoragePurchase(queryCtx, target, func() (string, error) { return generateCode(queryCtx) })
+			if err != nil {
+				result := skillStoragePurchaseResult(nil, err)
+				if result.Stage == "purchase-verification" {
+					result.Message = "购买预检查未完成；未提交购买"
+				}
+				return result
+			}
+			return control.Result{OK: true, Stage: "purchase-prepared", Message: "购买会话、实时报价及现有订阅已检查；等待你确认，未提交购买", Storage: prepared.Storage, StoragePlan: prepared.Plans, StoreAuthentication: &icloud.StoreAuthenticationInfo{Ready: true}}
+		}
 		if action == "storage-skill-purchase-us" {
 			buyer, ok := active.(interface {
 				SubmitSkillStoragePurchase(context.Context, appleservices.PurchaseTarget, string) (*appleservices.PurchaseResult, error)
@@ -856,15 +1403,9 @@ func run() (runErr error) {
 			defer done()
 			target := appleservices.PurchaseTarget{Bytes: 50 * 1024 * 1024 * 1024, PriceMinor: 99, Currency: "USD", Period: "month"}
 			purchase, err := buyer.SubmitSkillStoragePurchase(queryCtx, target, "290571")
-			if err != nil {
-				result := control.Result{Message: "美区购买或核验未完成；不得自动重试", Stage: "purchase"}
-				var failure *icloud.StorageError
-				if errors.As(err, &failure) {
-					result.Stage, result.HTTPStatus, result.AppleCode, result.AppleHint = failure.Stage, failure.HTTPStatus, failure.AppleCode, failure.Hint
-				}
-				return result
-			}
-			return control.Result{OK: true, Purchase: purchase, Message: "美区 50GB 订阅和付费配额均已核验", Stage: "purchase-completed"}
+			result := skillStoragePurchaseResult(purchase, err)
+			queueHMEForwardAfterPurchase(result, autoHMEForward)
+			return result
 		}
 		if action == "family-info" || action == "family-add-self" || action == "family-join-storage" {
 			executable, execErr := os.Executable()
@@ -875,7 +1416,7 @@ func run() (runErr error) {
 			if info, statErr := os.Stat(helper); statErr != nil || !info.Mode().IsRegular() {
 				return control.Result{Message: "家庭工具不可用", Stage: "family-worker"}
 			}
-			queryCtx, done := context.WithTimeout(actionCtx, 105*time.Second)
+			queryCtx, done := context.WithTimeout(actionCtx, 150*time.Second)
 			defer done()
 			args := []string{"-dir", *dir, "-safe-json"}
 			env := []string(nil)
@@ -896,6 +1437,9 @@ func run() (runErr error) {
 				if filepath.Dir(organizerDir) != accountsRoot {
 					return control.Result{Message: "组织者账号目录无效", Stage: "family-binding"}
 				}
+				if readyErr := ensureOrganizerFamilyReady(queryCtx, helper, organizerDir, runFamilyHelper); readyErr != nil {
+					return control.Result{Message: readyErr.Error(), Stage: "family-organizer-setup"}
+				}
 				args = []string{"-dir", organizerDir, "-add-pool-member-dir", *dir, "-target-password-env", "-safe-json"}
 				env = []string{"APPLESERVICES_TARGET_PASSWORD=" + password}
 				message, stage = "池内账号已加入家庭并通过双端回读", "family-added"
@@ -907,8 +1451,14 @@ func run() (runErr error) {
 			if action == "family-add-self" {
 				// The mutation runs under the organizer's identity; return a fresh
 				// target-side view so the UI never treats an invitation or one-sided
-				// response as completed membership.
+				// response as completed membership. Ephemeral FamilyKit auth can
+				// rotate the target's cached iCloud token, so refresh once on HTTP 401.
 				output, execErr = runFamilyHelper(queryCtx, helper, []string{"-dir", *dir, "-safe-json"}, nil)
+				if execErr != nil && strings.Contains(output, "HTTP 401") {
+					if renewed := renew(); renewed.OK {
+						output, execErr = runFamilyHelper(queryCtx, helper, []string{"-dir", *dir, "-safe-json"}, nil)
+					}
+				}
 				if execErr != nil {
 					return control.Result{Message: "家庭已提交，但目标账号回读未完成：" + lastNonEmptyLine(output), Stage: "family-readback"}
 				}
@@ -922,6 +1472,11 @@ func run() (runErr error) {
 			}
 			if action == "family-add-self" && family.StorageKnown && family.StorageAvailable && !family.StorageParticipating {
 				output, execErr = runFamilyHelper(queryCtx, helper, []string{"-dir", *dir, "-join-shared-storage", "-safe-json"}, nil)
+				if execErr != nil && strings.Contains(output, "HTTP 401") {
+					if renewed := renew(); renewed.OK {
+						output, execErr = runFamilyHelper(queryCtx, helper, []string{"-dir", *dir, "-join-shared-storage", "-safe-json"}, nil)
+					}
+				}
 				if execErr != nil {
 					return control.Result{Message: "家庭成员已加入，但共享储存加入未完成：" + lastNonEmptyLine(output), Stage: "family-storage", Family: family}
 				}
@@ -1111,7 +1666,20 @@ func run() (runErr error) {
 			return renew()
 		}
 		if action == "validate-account" {
+			if *resumeSession {
+				// Validate the restored session with Apple instead of starting
+				// a password challenge that this worker cannot complete.
+				result := renew()
+				if result.OK && result.Stage == "" {
+					result.Message = "Apple 已核验保存的登录会话，无需重新输入密码"
+				}
+				return result
+			}
+			status.LocalVerification = localVerificationNotAttempted
 			if err := active.BeginAccountValidation(); err != nil {
+				if terminal := accountTerminalState(err); terminal != "" {
+					return restrictAccount(terminal, err)
+				}
 				status.State, status.VerificationRequired = "refresh_failed", true
 				_ = status.save(*dir)
 				return control.Result{Stage: "reconnect-required", Message: "当前是免密恢复会话；设备管理身份需要一次带密码重连，请重新连接此账号"}
@@ -1124,6 +1692,9 @@ func run() (runErr error) {
 				return control.Result{OK: true, Message: "验证码已发送到受信任设备"}
 			}
 			client, err := active.Client()
+			if terminal := accountTerminalState(err); terminal != "" {
+				return restrictAccount(terminal, err)
+			}
 			if err != nil || client == nil || client.ADSID != accountID {
 				status.State, status.VerificationRequired = "refresh_failed", true
 				_ = status.save(*dir)
@@ -1142,9 +1713,15 @@ func run() (runErr error) {
 				return control.Result{Message: "当前没有待完成的账户验证"}
 			}
 			if err := active.SubmitCode(appleservices.TrustedDevice, commandCode); err != nil {
+				if terminal := accountTerminalState(err); terminal != "" {
+					return restrictAccount(terminal, err)
+				}
 				return control.Result{Message: "验证码无效或已过期，请重新输入"}
 			}
 			client, err := active.Client()
+			if terminal := accountTerminalState(err); terminal != "" {
+				return restrictAccount(terminal, err)
+			}
 			if err != nil || client == nil || client.ADSID != accountID {
 				return control.Result{Message: "验证码已通过，但登录会话未建立"}
 			}
@@ -1160,6 +1737,9 @@ func run() (runErr error) {
 		}
 		if action == "devices" {
 			devices, err := active.AccountDevices()
+			if terminal := accountTerminalState(err); terminal != "" {
+				return restrictAccount(terminal, err)
+			}
 			if err != nil {
 				return deviceListFailure(err)
 			}
@@ -1181,9 +1761,39 @@ func run() (runErr error) {
 		pendingMu.Lock()
 		transaction := pending
 		kind := pendingKind
+		commandNum := pendingCommand
 		pendingMu.Unlock()
 		if action != "code" && (transaction == "" || (visibleRequestID != "" && visibleRequestID != requestID(transaction))) {
 			return control.Result{Message: "登录请求已取消或发生变化"}
+		}
+		if kind == "unlock" && action != "code" {
+			pendingMu.Lock()
+			same := pending == transaction && pendingKind == "unlock"
+			pendingMu.Unlock()
+			if !same {
+				return control.Result{Message: "解锁请求已取消或发生变化"}
+			}
+			cmdCode := commandNum
+			if cmdCode == 0 {
+				cmdCode = aps.UnlockAccountCommand
+			}
+			if active.RespondToAuthPush(cmdCode, transaction, action == "allow") != nil {
+				return control.Result{Message: "Apple 未接受本次 Mac 解锁响应"}
+			}
+			pendingMu.Lock()
+			if pending == transaction {
+				pending = ""
+				pendingKind = ""
+				pendingCommand = 0
+				if panel != nil {
+					panel.SetPending(nil)
+				}
+			}
+			pendingMu.Unlock()
+			if action == "allow" {
+				return control.Result{OK: true, Message: "已批准此 Mac 解锁 Apple 账户请求，请回到网页继续操作"}
+			}
+			return control.Result{OK: true, Message: "已拒绝该解锁请求"}
 		}
 		code := ""
 		if action == "allow" && kind == "circle" {
@@ -1244,8 +1854,34 @@ func run() (runErr error) {
 		}
 		return control.Result{OK: true, Code: code, HideAt: time.Now().Add(time.Minute).UTC(), Message: "操作已完成"}
 	}
-	for {
+	// Only newly added accounts have a queued intent. Existing accounts are
+	// never provisioned as a side effect of upgrading/restarting the worker.
+	var autoMail <-chan time.Time
+	if task, loadErr := mailsetup.Load(*dir, appleID); loadErr == nil && task.AutoCreate && task.Phase != "ready" && !*listenOnly {
+		timer := time.NewTimer(time.Second)
+		defer timer.Stop()
+		autoMail = timer.C
+	}
+	// Reuse encrypted records; otherwise provision once after a paid-account
+	// login. The task's durable marker prevents replay after ambiguous creation.
+	if !*listenOnly {
+		autoAppPassword <- struct{}{}
+	}
+	// Leave the loop before accepting another push, command or queued job.
+	// Deferred cleanup closes APS and persists the restriction on shutdown.
+	for !accountstate.Restricted(status.State) {
 		select {
+		case <-autoAppPassword:
+			performAction(ctx, "app-password-auto", "", "", "", "", nil, "")
+		case <-autoHMEForward:
+			// Run after replying to the verified purchase, so web authentication
+			// cannot turn a completed subscription into an HTTP timeout.
+			performAction(ctx, "hme-auto-forward", "", "", "", "", nil, "")
+		case <-autoMail:
+			autoMail = nil // once per successful connection; no polling/retry loop
+			if task, err := mailsetup.Load(*dir, appleID); err == nil && task.Phase != "ready" {
+				performAction(ctx, "mail-ensure", "", "", "", "", nil, "")
+			}
 		case <-ctx.Done():
 			if errors.Is(ctx.Err(), context.Canceled) || (*listenFor > 0 && errors.Is(ctx.Err(), context.DeadlineExceeded)) {
 				return nil
@@ -1260,6 +1896,7 @@ func run() (runErr error) {
 			pendingMu.Lock()
 			pending = ""
 			pendingKind = ""
+			pendingCommand = 0
 			circles = newCircleManager(accountID, client.DSID)
 			if status.PairingState != "" {
 				status.PairingState = "interrupted"
@@ -1271,7 +1908,7 @@ func run() (runErr error) {
 			if saveErr := status.save(*dir); saveErr != nil {
 				return saveErr
 			}
-			fmt.Fprintln(os.Stderr, "Push connection ended; retaining the authenticated session and retrying:", err)
+			writeRuntimeDiagnostic(os.Stderr, time.Now(), "Push connection ended; retaining the authenticated session and retrying: reason="+pushFailureKind(err))
 			scheduleReconnect()
 		case <-reconnectTick:
 			reconnectTick = nil
@@ -1304,29 +1941,62 @@ func run() (runErr error) {
 				status.PushReconnectCount++
 				reconnectDelay = 2 * time.Second
 				listen(push)
-				fmt.Fprintln(os.Stderr, "Push connection restored with the existing token; account session retained.")
+				writeRuntimeDiagnostic(os.Stderr, time.Now(), "Push connection restored with the existing token; account session retained.")
 			}
 			if err := status.save(*dir); err != nil {
 				return err
 			}
+			if result.err == nil && renewalRecovery.schedulePostPush(postPushRecoveryDelay(*dir, accountID)) {
+				writeRuntimeDiagnostic(os.Stderr, time.Now(), "Scheduled staggered post-push session recovery.")
+			}
 		case command := <-panelCommands:
 			if command.Context.Err() != nil {
+				continue
+			}
+			if renewalPending != nil && renewalPending.NeedsTwoFactor() && status.VerificationRequired {
+				result, completed, restriction := pendingVerificationAction(renewalPending, renewalFactor, command.Action.Action, command.Code, &renewalLastSent, time.Now())
+				if restriction != nil {
+					result = restrictAccount(accountTerminalState(restriction), restriction)
+				} else if completed {
+					status.VerificationRequired = false
+					result = renew()
+				}
+				command.Reply <- result
 				continue
 			}
 			if (command.Action.Action == "allow" || command.Action.Action == "deny") && command.RequestID == "" {
 				command.Reply <- control.Result{Message: "请重新查看当前登录请求"}
 				continue
 			}
-			command.Reply <- performAction(command.Context, command.Action.Action, command.RequestID, command.Code, command.Label, command.Note)
-		case <-refresh.C:
-			result := renew()
-			if status.VerificationRequired {
-				return errVerificationRequired
+			result := performAction(command.Context, command.Action.Action, command.RequestID, command.Code, command.Label, command.Note, command.SecurityAnswers, command.SecurityBirthday)
+			queueHMEForwardAfterPurchase(result, autoAppPassword)
+			command.Reply <- result
+		case <-renewalRecovery.channel():
+			result := renewSessionFor(checkSessionOnly)
+			if shouldFinishInterruptedRenewal(result.OK, result.Stage, status.State, status.VerificationRequired, reconnect.blocked, password) {
+				// Network recovered after an interrupted regular renewal and the
+				// saved session or device token expired while offline; finish the
+				// regular renewal once with the saved password.
+				result = renew()
 			}
-			if result.OK {
-				fmt.Printf("Session renewed. Device query succeeded: count=%d, installation_visible=%t.\n", status.DeviceCount, status.InstallationVisible)
+			if result.OK && result.Stage == "" {
+				writeRuntimeDiagnostic(os.Stderr, time.Now(), "Session restored after a temporary connection failure.")
 			} else {
-				fmt.Fprintln(os.Stderr, "Session renewal failed; retaining the existing connection.")
+				writeRuntimeDiagnostic(os.Stderr, time.Now(), "Post-recovery session check state="+status.State)
+			}
+		case <-refresh.C:
+			if refreshStaggered {
+				refresh.Reset(*refreshEvery)
+				refreshStaggered = false
+			}
+			renewalRecovery.stop()
+			result := renew()
+			if result.Stage == "device_identity_refresh_required" {
+				writeRuntimeDiagnostic(os.Stdout, time.Now(), "iCloud session verified. Device management requires verification.")
+			} else if result.OK {
+				writeRuntimeDiagnostic(os.Stdout, time.Now(), fmt.Sprintf("Session renewed. Device query succeeded: count=%d, installation_visible=%t.", status.DeviceCount, status.InstallationVisible))
+			} else {
+				writeRuntimeDiagnostic(os.Stderr, time.Now(), fmt.Sprintf("Session renewal incomplete (state=%s).", status.State))
 			}
 		case event := <-events:
 			if event.Unsupported {
@@ -1341,19 +2011,30 @@ func run() (runErr error) {
 				continue
 			}
 			pendingMu.Lock()
+			preserveCircle := false
 			if event.Command == 100 {
-				preserveCircle := pending == event.TransactionID && pendingKind == "circle"
+				preserveCircle = pending == event.TransactionID && pendingKind == "circle"
 				if pending != event.TransactionID {
 					pendingKind = ""
 				}
 				pending = event.TransactionID
+				pendingCommand = 100
 				if panel != nil && !preserveCircle {
 					panel.SetPending(&control.Pending{ID: requestID(pending), Kind: pendingKind, ReceivedAt: time.Now().UTC()})
+				}
+			}
+			if event.Command == aps.UnlockAccountCommand {
+				pending = event.TransactionID
+				pendingKind = "unlock"
+				pendingCommand = aps.UnlockAccountCommand
+				if panel != nil {
+					panel.SetPending(&control.Pending{ID: requestID(pending), Kind: "unlock", ReceivedAt: time.Now().UTC()})
 				}
 			}
 			if event.Command == 400 && pending == event.PreviousTransactionID {
 				pending = ""
 				pendingKind = ""
+				pendingCommand = 0
 				if panel != nil {
 					panel.SetPending(nil)
 				}
@@ -1376,11 +2057,10 @@ func run() (runErr error) {
 					}
 				} else {
 					phase, err := circles.handle(event, sendCircle, freshCircleCode)
+					status.PairingState = phase
 					if err != nil {
-						status.PairingState = "exchange_failed"
-						fmt.Fprintln(os.Stderr, "Circle exchange failed; account session retained.")
+						fmt.Fprintln(os.Stderr, "Circle exchange failed:", phase)
 					} else {
-						status.PairingState = phase
 						fmt.Fprintln(os.Stderr, "Circle progress:", phase)
 					}
 				}
@@ -1393,12 +2073,39 @@ func run() (runErr error) {
 				fmt.Fprintln(os.Stderr, "Apple delivered a device-status notification for this account. This does not verify code generation.")
 			}
 			if event.Command == 100 {
-				if *background {
+				if *autoApprove && !*listenOnly && !preserveCircle {
+					autoCtx, autoCancel := context.WithTimeout(ctx, 25*time.Second)
+					res := performAction(autoCtx, "allow", requestID(event.TransactionID), "", "", "", nil, "")
+					autoCancel()
+					if res.OK {
+						fmt.Fprintln(os.Stderr, "Auto-approved AuthKit sign-in request.")
+					} else {
+						fmt.Fprintln(os.Stderr, "Auto-approval of AuthKit sign-in request did not complete; kept pending for manual approval.")
+					}
+				} else if *background {
 					fmt.Fprintln(os.Stderr, "An AuthKit sign-in request arrived for this account; no automatic approval in background mode.")
 				} else if *listenOnly {
 					fmt.Fprintln(os.Stderr, "An AuthKit sign-in request arrived for this account. Code generation is unavailable in observation mode.")
 				} else {
 					fmt.Fprintln(os.Stderr, "A sign-in request arrived for this account. Type allow to display a code, deny to reject it, or press Enter to ignore.")
+				}
+			}
+			if event.Command == aps.UnlockAccountCommand && *autoApprove && !*listenOnly {
+				autoCtx, autoCancel := context.WithTimeout(ctx, 25*time.Second)
+				res := performAction(autoCtx, "allow", requestID(event.TransactionID), "", "", "", nil, "")
+				autoCancel()
+				if res.OK {
+					fmt.Fprintln(os.Stderr, "Auto-approved Apple Account unlock request.")
+				} else {
+					fmt.Fprintln(os.Stderr, "Auto-approval of Apple Account unlock request did not complete; kept pending for manual approval.")
+				}
+			} else if event.Command == aps.UnlockAccountCommand {
+				if *background {
+					fmt.Fprintln(os.Stderr, "An AuthKit account-unlock request arrived for this account; awaiting explicit approval in dashboard.")
+				} else if *listenOnly {
+					fmt.Fprintln(os.Stderr, "An AuthKit account-unlock request arrived for this account. Approval is unavailable in observation mode.")
+				} else {
+					fmt.Fprintln(os.Stderr, "An account-unlock request arrived for this Mac. Type allow to approve unlock, deny to reject it, or press Enter to ignore.")
 				}
 			}
 			if event.Command == 400 {
@@ -1417,7 +2124,7 @@ func run() (runErr error) {
 			if choice != "devices" && choice != "refresh" && choice != "code" && choice != "allow" && choice != "deny" {
 				continue
 			}
-			result := performAction(ctx, choice, "", "", "", "")
+			result := performAction(ctx, choice, "", "", "", "", nil, "")
 			if result.Code != "" {
 				fmt.Println("Apple verification code:", result.Code)
 			} else {
@@ -1425,6 +2132,7 @@ func run() (runErr error) {
 			}
 		}
 	}
+	return nil
 }
 
 func lastNonEmptyLine(value string) string {
@@ -1446,6 +2154,7 @@ const familyStatusPrefix = "FAMILY_STATUS_JSON="
 
 func runFamilyHelper(ctx context.Context, helper string, args, extraEnv []string) (string, error) {
 	command := exec.CommandContext(ctx, helper, args...)
+	backgroundexec.Configure(command)
 	command.Env = append(os.Environ(), extraEnv...)
 	var output bytes.Buffer
 	command.Stdout = &output

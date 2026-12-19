@@ -8,6 +8,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -63,6 +64,7 @@ func run() error {
 	dump := flag.String("dump", "", "private output for account setup response")
 	checkpoint := flag.String("checkpoint", "", "private output for fresh GSA session; not iCloud acceptance")
 	accept := flag.Bool("accept-terms", false, "submit the terms update only after the account owner explicitly agrees")
+	termsOnly := flag.Bool("terms-only", false, "stop after verified terms acceptance without performing an un-NAC'd delegate exchange")
 	expectedTerms := flag.String("expected-terms", "", "approved region:icloud-version:media-version, required for acceptance")
 	resume := flag.String("resume", "", "reuse a private bound GSA checkpoint without another password request")
 	icloudResume := flag.String("icloud-resume", "", "read quota and optional offers using a bound accepted iCloud checkpoint; no login or delegate exchange")
@@ -94,6 +96,9 @@ func run() error {
 	}
 	if *delegateOnly && *accept {
 		return fmt.Errorf("delegate-only cannot accept terms")
+	}
+	if *termsOnly && !*accept {
+		return fmt.Errorf("terms-only requires accept-terms")
 	}
 	if *storagePlan && !*delegateOnly && *icloudResume == "" {
 		return fmt.Errorf("storage-plan requires delegate-only or icloud-resume diagnostics")
@@ -156,7 +161,7 @@ func run() error {
 		return fmt.Errorf("APS token unavailable")
 	}
 	library, _ := filepath.Abs(".cache/openbubbles-store/rust_lib_bluebubbles.dll")
-	native, err := nativeadi.NewClient(nativeadi.Config{LibraryPath: library, ProfileDir: profile, Python: "python", Identifier: device.Identifier, Serial: device.SerialNumber, PushToken: hardware.Push.Token})
+	native, err := nativeadi.NewClient(nativeadi.Config{LibraryPath: library, ProfileDir: profile, Python: "python", Identifier: device.Identifier, Serial: device.SerialNumber, PushToken: hardware.Push.Token, Model: device.Model, BoardID: device.BoardID})
 	if err != nil {
 		return err
 	}
@@ -225,7 +230,7 @@ func run() error {
 		for service, token := range saved.Tokens {
 			services[service] = map[string]any{"token": token}
 		}
-		auth = &gsa.LoginResult{SessionPayload: map[string]any{"adsid": saved.DSID, "t": services}}
+		auth = &gsa.LoginResult{SessionPayload: map[string]any{"adsid": saved.DSID, "t": services, "GsIdmsToken": saved.DeviceIdentityToken}}
 		if _, err := client.AnisetteHeaders(); err != nil {
 			return err
 		}
@@ -413,6 +418,11 @@ func run() error {
 	}
 	if *checkpoint != "" {
 		fresh := appleservices.Session{AppleID: username, DSID: adsid, Tokens: map[string]string{}}
+		if idms, ok := auth.SessionPayload["GsIdmsToken"].(string); ok && idms != "" {
+			fresh.DeviceIdentityToken = idms
+		} else if saved.DeviceIdentityToken != "" {
+			fresh.DeviceIdentityToken = saved.DeviceIdentityToken
+		}
 		for service, value := range services {
 			if fields, ok := value.(map[string]any); ok {
 				if token, ok := fields["token"].(string); ok {
@@ -449,6 +459,13 @@ func run() error {
 		}
 		fmt.Printf("delegate accepted; mme-token-present=%t\n", tokens.MMEAuthToken != "")
 		quota, err := icloud.FetchStorageInfo(ctx, tokens.ServiceData, username, tokens.DSID, adsid, tokens.MMEAuthToken, headers)
+		if err != nil {
+			var storageErr *icloud.StorageError
+			if errors.As(err, &storageErr) && storageErr.Stage == "transport" && ctx.Err() == nil {
+				time.Sleep(time.Second)
+				quota, err = icloud.FetchStorageInfo(ctx, tokens.ServiceData, username, tokens.DSID, adsid, tokens.MMEAuthToken, headers)
+			}
+		}
 		if err != nil {
 			return err
 		}
@@ -592,6 +609,9 @@ func run() error {
 	fmt.Printf("terms-update HTTP=%d; success=%t\n", updated.StatusCode, accepted)
 	if updated.StatusCode != http.StatusOK || !accepted {
 		return fmt.Errorf("terms update refused; iCloud acceptance not established")
+	}
+	if *termsOnly {
+		return nil
 	}
 	headers, err = headersProvider.Headers()
 	if err != nil {

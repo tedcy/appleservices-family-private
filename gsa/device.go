@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Laky-64/appleservices/internal/netdiag"
 	"howett.net/plist"
 )
 
@@ -25,9 +26,22 @@ type DeviceRequestError struct {
 	HTTPStatus    int
 	Code          int64
 	ServerMessage string
+	Transport     bool
+	transportKind string
+}
+
+// TransportFailureKind deliberately exposes no original transport error text.
+func (e *DeviceRequestError) TransportFailureKind() string {
+	if e.transportKind == "" {
+		return "unknown"
+	}
+	return e.transportKind
 }
 
 func (e *DeviceRequestError) Error() string {
+	if e.Transport {
+		return "gsa: account-device request transport failed"
+	}
 	return fmt.Sprintf("gsa: account-device request status %d (ec=%d)", e.HTTPStatus, e.Code)
 }
 
@@ -71,7 +85,7 @@ func (c *Client) accountRequest(method, endpoint string, headers map[string]stri
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	resp, err := client.Do(req)
 	if err != nil {
-		return nil, errors.New("gsa: account-device request transport failed")
+		return nil, &DeviceRequestError{Transport: true, transportKind: netdiag.Kind(err)}
 	}
 	defer resp.Body.Close()
 	data, readErr := readAccountResponse(resp)
@@ -263,6 +277,13 @@ func (c *Client) AccountDeviceDetails(payload map[string]any, device AccountDevi
 }
 
 func (c *Client) RespondToSignIn(payload map[string]any, transaction string, allow bool) error {
+	return c.RespondToAuthPush(payload, 100, transaction, allow)
+}
+
+func (c *Client) RespondToAuthPush(payload map[string]any, command int, transaction string, allow bool) error {
+	if command != 100 && command != 310 {
+		return errors.New("gsa: unsupported AuthKit push command")
+	}
 	if transaction == "" || len(transaction) > 512 {
 		return errors.New("gsa: invalid sign-in transaction")
 	}
@@ -287,7 +308,7 @@ func (c *Client) RespondToSignIn(payload map[string]any, transaction string, all
 		action = "defbtn"
 	}
 	body, err := plist.Marshal(map[string]any{"Header": map[string]any{}, "Request": map[string]any{
-		"action": action, "cmd": 100, "txnid": transaction, "prkgen": false,
+		"action": action, "cmd": command, "txnid": transaction, "prkgen": false,
 	}}, plist.XMLFormat)
 	if err != nil {
 		return err
@@ -314,4 +335,20 @@ func (c *Client) RespondToSignIn(payload map[string]any, transaction string, all
 		return &AuthenticationError{Operation: "teardown", Code: ec}
 	}
 	return nil
+}
+
+// RespondToAuthPushWithToken answers a pending AuthKit push (cmd 100 or 310)
+// using an account's persisted ADSID and heartbeat token without initiating an
+// interactive GSA password sign-in.
+func RespondToAuthPushWithToken(anisette AnisetteProvider, adsid, heartbeatToken string, command int, transaction string, allow bool) error {
+	if anisette == nil || strings.TrimSpace(adsid) == "" || strings.TrimSpace(heartbeatToken) == "" {
+		return errors.New("gsa: heartbeat credentials unavailable")
+	}
+	payload := map[string]any{
+		"adsid": strings.TrimSpace(adsid),
+		"t": map[string]any{
+			"com.apple.gs.idms.hb": map[string]any{"token": strings.TrimSpace(heartbeatToken)},
+		},
+	}
+	return NewClient(anisette).RespondToAuthPush(payload, command, transaction, allow)
 }
