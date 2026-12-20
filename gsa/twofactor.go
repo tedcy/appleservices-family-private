@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Laky-64/appleservices/internal/accountregion"
 	"github.com/Laky-64/http"
 	"howett.net/plist"
 )
@@ -161,6 +162,7 @@ func (c *Client) twoFactorHeaders(dsid, idmsToken string) (map[string]string, er
 			headers[key] = value
 		}
 	}
+	accountregion.FromHeaders(anisetteHeaders).Apply(headers)
 	return headers, nil
 }
 

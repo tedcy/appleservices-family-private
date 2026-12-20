@@ -9,6 +9,7 @@ import (
 	"github.com/Laky-64/appleservices/anisette"
 	"github.com/Laky-64/appleservices/gsa"
 	"github.com/Laky-64/appleservices/icloud"
+	"github.com/Laky-64/appleservices/internal/accountregion"
 	"github.com/Laky-64/appleservices/internal/accountstate"
 )
 
@@ -64,6 +65,11 @@ func prepareLogin(creds Credentials, store Store, requirePassword bool, opts ...
 	for _, opt := range opts {
 		opt(&o)
 	}
+	if o.country != "" {
+		if _, err := accountregion.Resolve(o.country); err != nil {
+			return nil, nil, err
+		}
+	}
 	l := &Login{creds: creds, store: store, fetchDelegate: o.fetchDelegate}
 	if o.anisette != nil {
 		l.anisette = o.anisette
@@ -100,6 +106,12 @@ func prepareLogin(creds Credentials, store Store, requirePassword bool, opts ...
 	// account-registration serial during this explicit diagnostic path.
 	if l.serialNumber != "" && strings.TrimSpace(os.Getenv("APPLESERVICES_NAC_VALIDATION_FILE")) == "" {
 		l.anisette = identityAnisette{provider: l.anisette, serial: l.serialNumber}
+	}
+	if o.country != "" {
+		l.anisette, err = accountregion.Wrap(l.anisette, o.country)
+		if err != nil {
+			return nil, nil, err
+		}
 	}
 	l.backend = o.newBackend(l.anisette, gsess)
 	if l.serialNumber != "" {

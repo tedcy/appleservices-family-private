@@ -42,7 +42,10 @@ func literal(page, key string) string {
 	return value
 }
 
-func PrepareTerms(page []byte, appleID, udid string, apsToken []byte, timezone string) (*TermsPlan, error) {
+func PrepareTerms(page []byte, appleID, udid string, apsToken []byte, timezone, language string) (*TermsPlan, error) {
+	if language != "en" && language != "tr" {
+		return nil, errors.New("accountsetup: unsupported terms language")
+	}
 	source := string(page)
 	if !flag(source, "updateMode", true) || !flag(source, "deviceQualified", true) || !flag(source, "internalServerError", false) {
 		return nil, errors.New("accountsetup: page is not a qualified existing-account update")
@@ -114,7 +117,7 @@ func PrepareTerms(page []byte, appleID, udid string, apsToken []byte, timezone s
 		"udid": {udid}, "aps-token": {strings.ToUpper(hex.EncodeToString(apsToken))},
 		"mobileme-setup-token": {fields["setuptoken_field"]}, "tos-version": {iCloud}, "ams-tos-version": {media},
 		"macos-tos-version": {fields["macostosversion_field"]}, "warranty-tos-version": {fields["warrantytosversion_field"]},
-		"language": {"en"}, "timezone": {timezone}, "certQualify": {fields["certQualify_field"]}, "certId": {fields["certId_field"]},
+		"language": {language}, "timezone": {timezone}, "certQualify": {fields["certQualify_field"]}, "certId": {fields["certId_field"]},
 	}
 	if parental := fields["parentalConsentversion_field"]; parental != "" {
 		values.Set("parentalConsent-version", parental)

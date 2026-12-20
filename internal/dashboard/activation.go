@@ -123,14 +123,11 @@ func (s *Server) runActivationCmd(ctx context.Context, root, dir, appleID, execu
 }
 
 func activationTargetCountry(dir, appleID string) (string, error) {
-	state, err := itunesstatus.Load(dir, appleID)
-	if os.IsNotExist(err) {
-		return "US", nil // Legacy accounts have no initialization target.
-	}
+	country, err := itunesstatus.Country(dir, appleID)
 	if err != nil {
 		return "", errors.New("无法读取账号初始化地区，请先核实 iTunes Store 状态")
 	}
-	return state.TargetCountry, nil
+	return country, nil
 }
 
 func activationCommandArgs(dir, appleID, executable string, args []string) ([]string, error) {

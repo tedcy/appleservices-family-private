@@ -18,6 +18,7 @@ import (
 
 	"github.com/Laky-64/http"
 
+	"github.com/Laky-64/appleservices/internal/accountregion"
 	"github.com/Laky-64/appleservices/internal/httpx"
 	"github.com/Laky-64/appleservices/internal/srp"
 	"github.com/Laky-64/appleservices/internal/uuid"
@@ -142,6 +143,7 @@ func (c *Client) doRequest(request map[string]any) (map[string]any, error) {
 			headers["User-Agent"] = "akd/1.0 CFNetwork/1399 Darwin/22.1.0"
 		}
 	}
+	accountregion.FromHeaders(anisetteHeaders).Apply(headers)
 
 	// Authentication POSTs can be processed even when the response is lost
 	// or malformed. Never replay the body, including across redirects.
@@ -243,7 +245,6 @@ func (c *Client) buildCPD() (map[string]any, error) {
 		cpd["svct"] = "icloud"
 		cpd["capp"] = "AppleIDSettings"
 		cpd["cbid"] = "com.apple.systempreferences.AppleIDSettings"
-		cpd["loc"], cpd["cou"] = "en_US", "US"
 		cpd["X-Apple-I-Request-UUID"] = c.requestID
 		cpd["X-Apple-I-Device-Configuration-Mode"] = "0"
 		cpd["X-Apple-Requested-Partition"] = "0"
@@ -254,6 +255,10 @@ func (c *Client) buildCPD() (map[string]any, error) {
 		if !strings.EqualFold(k, "User-Agent") {
 			cpd[k] = v
 		}
+	}
+	if c.nativeDevice {
+		region := accountregion.FromHeaders(h)
+		cpd["loc"], cpd["cou"] = region.Locale, region.Country
 	}
 	return cpd, nil
 }

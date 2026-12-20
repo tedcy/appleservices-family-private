@@ -58,3 +58,29 @@ func TestTargetCountryRoundTrip(t *testing.T) {
 		t.Fatal("unsupported target accepted")
 	}
 }
+
+func TestCountryUsesOnlyTheBoundAccountState(t *testing.T) {
+	dir := t.TempDir()
+	const owner = "owner@example.test"
+	if country, err := Country(dir, owner); err != nil || country != "US" {
+		t.Fatalf("legacy default: %q %v", country, err)
+	}
+	state := &State{AppleID: owner, TargetCountry: "TR", Phase: "pending"}
+	if err := state.Save(dir); err != nil {
+		t.Fatal(err)
+	}
+	if country, err := Country(dir, owner); err != nil || country != "TR" {
+		t.Fatalf("saved TR target: %q %v", country, err)
+	}
+	if _, err := Country(dir, "other@example.test"); err == nil {
+		t.Fatal("another account's target was accepted")
+	}
+	for _, invalid := range []string{`{`, `{"apple_id":"owner@example.test","phase":"pending","target_country":"DE"}`} {
+		if err := os.WriteFile(filepath.Join(dir, statusFileName), []byte(invalid), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := Country(dir, owner); err == nil {
+			t.Fatal("invalid state silently defaulted to US")
+		}
+	}
+}

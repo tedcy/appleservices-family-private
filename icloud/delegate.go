@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/Laky-64/appleservices/gsa"
+	"github.com/Laky-64/appleservices/internal/accountregion"
 	"github.com/Laky-64/appleservices/internal/httpx"
 	"github.com/Laky-64/appleservices/internal/uuid"
 	"github.com/Laky-64/http"
@@ -43,6 +44,8 @@ type DelegateTokens struct {
 // separately refreshed PET; this function never falls back or retries a refusal.
 func FetchDelegateTokens(anisetteHeaders map[string]string, username, adsid, pet string) (DelegateTokens, error) {
 	anisetteHeaders = httpx.NormalizeAnisetteHeaders(anisetteHeaders)
+	region := accountregion.FromHeaders(anisetteHeaders)
+	region.Apply(anisetteHeaders)
 	profile := strings.TrimSpace(os.Getenv("APPLESERVICES_DELEGATE_PATH"))
 	if profile == "" && strings.TrimSpace(os.Getenv("APPLESERVICES_DELEGATE_V2")) != "" {
 		profile = "v2"
@@ -91,8 +94,8 @@ func FetchDelegateTokens(anisetteHeaders map[string]string, username, adsid, pet
 			"protocolVersion": "1.0",
 			"userInfo": map[string]any{
 				"client-id": strings.ToUpper(uuid.New()),
-				"language":  "en-US",
-				"timezone":  "America/New_York",
+				"language":  region.Language,
+				"timezone":  region.TimeZone,
 			},
 		}
 	default:

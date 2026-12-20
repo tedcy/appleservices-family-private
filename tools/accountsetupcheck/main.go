@@ -12,6 +12,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/cookiejar"
 	"net/url"
@@ -24,6 +25,7 @@ import (
 	"github.com/Laky-64/appleservices/anisette"
 	"github.com/Laky-64/appleservices/gsa"
 	"github.com/Laky-64/appleservices/icloud"
+	"github.com/Laky-64/appleservices/internal/accountregion"
 	"github.com/Laky-64/appleservices/internal/accountsetup"
 	"github.com/Laky-64/appleservices/nativeadi"
 	"howett.net/plist"
@@ -89,8 +91,9 @@ func run() error {
 	termsAccepted := flag.Bool("terms-accepted", false, "add the reference cookie after this account's verified terms success")
 	icloudCheckpoint := flag.String("icloud-checkpoint", "", "private accepted iCloud session output; separate from live dashboard session")
 	flag.Parse()
-	if *country != "US" && *country != "TR" {
-		return fmt.Errorf("country must be US or TR")
+	region, countryErr := accountregion.Resolve(*country)
+	if countryErr != nil {
+		return countryErr
 	}
 	if *dir == "" || (*dump == "" && !*nativeOnly && *icloudResume == "") {
 		return fmt.Errorf("dir and private dump are required")
@@ -190,6 +193,15 @@ func run() error {
 		fmt.Printf("native ADI ready; bound-device=true; MD-bytes=%d; MID-bytes=%d; account authentication untested\n", len(headers["X-Apple-I-MD"]), len(headers["X-Apple-I-MD-M"]))
 		return nil
 	}
+	var headersProvider gsa.AnisetteProvider = native
+	if strings.TrimSpace(os.Getenv("APPLESERVICES_REMOTE_ANISETTE")) == "1" {
+		headersProvider = anisette.NewProvider()
+		fmt.Println("remote anisette enabled; Apple requests remain direct (no HTTP/SOCKS proxy)")
+	}
+	headersProvider, err = accountregion.Wrap(headersProvider, *country)
+	if err != nil {
+		return err
+	}
 	if *icloudResume != "" {
 		var accepted struct {
 			Session     appleservices.Session `json:"session"`
@@ -200,7 +212,7 @@ func run() error {
 		if err != nil || json.Unmarshal(data, &accepted) != nil || !strings.EqualFold(accepted.Session.AppleID, username) || accepted.ADSID != saved.DSID || accepted.Session.DSID == "" || accepted.Session.Tokens["mmeAuthToken"] == "" {
 			return fmt.Errorf("accepted iCloud checkpoint account binding failed")
 		}
-		headers, err := native.Headers()
+		headers, err := headersProvider.Headers()
 		if err != nil {
 			return err
 		}
@@ -214,11 +226,6 @@ func run() error {
 			return readStorageOffers(ctx, username, accepted.Session.DSID, accepted.ADSID, token, saved.Tokens["com.apple.gs.icloud.storage.buy"], headers)
 		}
 		return nil
-	}
-	var headersProvider gsa.AnisetteProvider = native
-	if strings.TrimSpace(os.Getenv("APPLESERVICES_REMOTE_ANISETTE")) == "1" {
-		headersProvider = anisette.NewProvider()
-		fmt.Println("remote anisette enabled; Apple requests remain direct (no HTTP/SOCKS proxy)")
 	}
 	cookies := map[string][]gsa.CookieKV{}
 	for _, cookie := range saved.Cookies {
@@ -520,6 +527,11 @@ func run() error {
 	} {
 		request.Header.Set(key, value)
 	}
+	regionHeaders := map[string]string{}
+	region.Apply(regionHeaders)
+	for key, value := range regionHeaders {
+		request.Header.Set(key, value)
+	}
 	jar, _ := cookiejar.New(nil)
 	for endpoint, cookies := range state.Cookies {
 		u, err := url.Parse(endpoint)
@@ -559,7 +571,11 @@ func run() error {
 	if response.StatusCode != http.StatusOK {
 		return fmt.Errorf("account setup page was refused")
 	}
-	plan, err := accountsetup.PrepareTerms(data, username, hardware.OSConfig.UDID, hardware.Push.Token, "Asia/Singapore")
+	termsTimezone := "Asia/Singapore"
+	if region.Country == "TR" {
+		termsTimezone = region.TimeZone
+	}
+	plan, err := accountsetup.PrepareTerms(data, username, hardware.OSConfig.UDID, hardware.Push.Token, termsTimezone, region.BaseLanguage)
 	if err != nil {
 		return err
 	}
@@ -586,6 +602,8 @@ func run() error {
 	if err != nil {
 		return err
 	}
+	updateHeaders = maps.Clone(updateHeaders)
+	region.Apply(updateHeaders)
 	for _, key := range []string{"X-Apple-I-MD", "X-Apple-I-MD-M", "X-Apple-I-MD-RINFO", "X-Mme-Device-Id"} {
 		if updateHeaders[key] == "" {
 			return fmt.Errorf("missing anisette data for terms update")

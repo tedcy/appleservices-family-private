@@ -75,6 +75,13 @@ type options struct {
 	servers       []string
 	serialNumber  string
 	pushToken     []byte
+	country       string
+}
+
+// WithCountry selects this account's US or TR request environment. The preference
+// is not proof of the account's live country; callers must verify Apple's data.
+func WithCountry(country string) Option {
+	return func(o *options) { o.country = country }
 }
 
 // WithDeviceSerialNumber identifies this installation in account-device calls.

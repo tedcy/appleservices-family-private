@@ -47,6 +47,19 @@ func Load(dir, appleID string) (*State, error) {
 	return &s, nil
 }
 
+// Country uses the saved account target and preserves the legacy US default.
+// Invalid or cross-account state must never silently select a different country.
+func Country(dir, appleID string) (string, error) {
+	state, err := Load(dir, appleID)
+	if os.IsNotExist(err) {
+		return "US", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	return state.TargetCountry, nil
+}
+
 func (s *State) Save(dir string) error {
 	s.UpdatedAt = time.Now().UTC()
 	data, err := json.Marshal(s)

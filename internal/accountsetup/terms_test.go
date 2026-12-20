@@ -13,7 +13,7 @@ func testPage(owner string) []byte {
 }
 
 func TestTermsUpdateNeedsConsentAndPreservesScope(t *testing.T) {
-	p, err := PrepareTerms(testPage("owner@example.test"), "owner@example.test", strings.Repeat("a", 64), make([]byte, 32), "Asia/Singapore")
+	p, err := PrepareTerms(testPage("owner@example.test"), "owner@example.test", strings.Repeat("a", 64), make([]byte, 32), "Asia/Singapore", "en")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -39,7 +39,7 @@ func TestTermsUpdateNeedsConsentAndPreservesScope(t *testing.T) {
 
 func TestTermsUpdateRejectsDifferentAccountAndCreationPage(t *testing.T) {
 	for _, page := range [][]byte{testPage("other@example.test"), []byte(strings.ReplaceAll(string(testPage("owner@example.test")), "updateMode:true", "updateMode:false"))} {
-		if _, err := PrepareTerms(page, "owner@example.test", strings.Repeat("a", 64), make([]byte, 32), "Asia/Singapore"); err == nil {
+		if _, err := PrepareTerms(page, "owner@example.test", strings.Repeat("a", 64), make([]byte, 32), "Asia/Singapore", "en"); err == nil {
 			t.Fatal("unbound or account creation page accepted")
 		}
 	}
@@ -47,7 +47,7 @@ func TestTermsUpdateRejectsDifferentAccountAndCreationPage(t *testing.T) {
 
 func TestTermsUpdateAllowsICloudOnlyVersion(t *testing.T) {
 	page := []byte(strings.Replace(string(testPage("owner@example.test")), `id="amstosversion_field" value="456"`, `id="amstosversion_field" value=""`, 1))
-	p, err := PrepareTerms(page, "owner@example.test", strings.Repeat("a", 64), make([]byte, 32), "Asia/Singapore")
+	p, err := PrepareTerms(page, "owner@example.test", strings.Repeat("a", 64), make([]byte, 32), "Asia/Singapore", "en")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -62,5 +62,25 @@ func TestTermsUpdateAllowsICloudOnlyVersion(t *testing.T) {
 	values, err := url.ParseQuery(string(data))
 	if err != nil || values.Get("tos-version") != "123" || values.Get("ams-tos-version") != "" {
 		t.Fatal("iCloud-only agreement was not preserved")
+	}
+}
+
+func TestTurkishTermsPreserveServerCountryAndSubmitSelectedEnvironment(t *testing.T) {
+	page := []byte(strings.Replace(string(testPage("owner@example.test")), `value="JP"`, `value="TR"`, 1))
+	plan, err := PrepareTerms(page, "owner@example.test", strings.Repeat("a", 64), make([]byte, 32), "Europe/Istanbul", "tr")
+	if err != nil {
+		t.Fatal(err)
+	}
+	request, err := plan.Request(true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, _ := io.ReadAll(request.Body)
+	values, err := url.ParseQuery(string(data))
+	if err != nil || plan.Country != "TR" || values.Get("language") != "tr" || values.Get("timezone") != "Europe/Istanbul" {
+		t.Fatal("Turkish terms lost the returned country or selected environment", err)
+	}
+	if values.Has("country") || values.Has("countryCode") {
+		t.Fatal("invented an account-country write in the terms form")
 	}
 }

@@ -27,6 +27,7 @@ import (
 	"github.com/Laky-64/appleservices/internal/circle"
 	"github.com/Laky-64/appleservices/internal/control"
 	"github.com/Laky-64/appleservices/internal/hmesync"
+	"github.com/Laky-64/appleservices/internal/itunesstatus"
 	"github.com/Laky-64/appleservices/internal/mailsetup"
 	"github.com/Laky-64/appleservices/nativeadi"
 )
@@ -173,6 +174,10 @@ func run() (runErr error) {
 	if appleID == "" || (!*resumeSession && !*useSavedPassword && password == "") {
 		return errors.New("APPLESERVICES_APPLEID and APPLESERVICES_PASSWORD are required")
 	}
+	accountCountry, err := itunesstatus.Country(*dir, appleID)
+	if err != nil {
+		return errors.New("无法读取账号初始化地区，请先核实 iTunes Store 状态")
+	}
 	os.Unsetenv("APPLESERVICES_APPLEID")
 	os.Unsetenv("APPLESERVICES_PASSWORD")
 	storedPassword := savedLoginPassword(store, appleID)
@@ -261,7 +266,7 @@ func run() (runErr error) {
 	if serial == "" {
 		serial = "AS" + strings.ToUpper(fmt.Sprintf("%x", identity[:5]))
 	}
-	options := []appleservices.Option{appleservices.WithAnisetteServers(*server), appleservices.WithDeviceSerialNumber(serial), appleservices.WithPushToken(push.State().Token)}
+	options := []appleservices.Option{appleservices.WithAnisetteServers(*server), appleservices.WithDeviceSerialNumber(serial), appleservices.WithPushToken(push.State().Token), appleservices.WithCountry(accountCountry)}
 	var localADI *nativeadi.Client
 	if *useNativeADI {
 		library, err := filepath.Abs(*adiLibrary)

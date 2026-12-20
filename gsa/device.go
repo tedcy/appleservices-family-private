@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Laky-64/appleservices/internal/accountregion"
 	"github.com/Laky-64/appleservices/internal/netdiag"
 	"howett.net/plist"
 )
@@ -142,6 +143,7 @@ func (c *Client) authenticatedDeviceHeaders(payload map[string]any) (map[string]
 	result["Content-Type"] = "text/x-xml-plist"
 	result["Accept"] = "*/*"
 	result["Accept-Language"] = "en-US,en;q=0.9"
+	accountregion.FromHeaders(headers).Apply(result)
 	return result, nil
 }
 
@@ -172,8 +174,10 @@ func (c *Client) RegisterDevice(payload map[string]any, registration DeviceRegis
 	// These are this client's capabilities, not the account's cloud settings.
 	headers["X-Apple-I-CDP-Status"] = "false"
 	headers["X-Apple-I-OT-Status"] = "false"
+	region := accountregion.FromHeaders(headers)
+	region.Apply(headers)
 	request := map[string]any{
-		"dn": registration.Name, "event": "liveness", "loc": "en_US",
+		"dn": registration.Name, "event": "liveness", "loc": region.Locale,
 		"services": []string{"icloud"}, "cfuids": []string{},
 		"cdpStatus": false, "circleStatus": false, "otStatus": false,
 		"rep": 1, "ut": 1, "signinPartition": 1,

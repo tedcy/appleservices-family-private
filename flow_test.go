@@ -6,6 +6,7 @@ import (
 
 	"github.com/Laky-64/appleservices/gsa"
 	"github.com/Laky-64/appleservices/icloud"
+	"github.com/Laky-64/appleservices/internal/accountregion"
 )
 
 type memoryStore struct {
@@ -87,6 +88,51 @@ func testOptions(b *fakeBackend, fetch delegateFetcher) []Option {
 
 func testDelegate(map[string]string, string, string, string) (icloud.DelegateTokens, error) {
 	return icloud.DelegateTokens{DSID: "test-dsid", MMEAuthToken: "test-mme"}, nil
+}
+
+func TestCountryOptionReachesLoginAndDelegateAcrossReauthentication(t *testing.T) {
+	for _, country := range []string{"US", "TR", "US"} {
+		backend := &fakeBackend{results: []*gsa.LoginResult{testResult(false), testResult(false)}}
+		backendHeaders, delegateCalls := 0, 0
+		fetch := func(headers map[string]string, id, adsid, pet string) (icloud.DelegateTokens, error) {
+			delegateCalls++
+			if accountregion.Header(headers, "X-MMe-Country") != country {
+				t.Fatal("delegate lost the account's selected country")
+			}
+			return testDelegate(headers, id, adsid, pet)
+		}
+		opts := testOptions(backend, fetch)
+		opts = append(opts, WithCountry(country), func(o *options) {
+			o.newBackend = func(provider gsa.AnisetteProvider, _ *gsa.Session) loginBackend {
+				headers, err := provider.Headers()
+				if err != nil || accountregion.Header(headers, "X-MMe-Country") != country {
+					t.Fatal("login backend lost the account country", err)
+				}
+				backendHeaders++
+				return backend
+			}
+		})
+		store := &memoryStore{}
+		for attempt := 0; attempt < 2; attempt++ {
+			login, err := BeginLogin(Credentials{"owner@example.test", "fixture-password"}, store, opts...)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := login.Client(); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if backendHeaders != 2 || delegateCalls != 2 || backend.calls != 2 {
+			t.Fatal("initial login or reauthentication was not exercised")
+		}
+	}
+	backendCalled := false
+	_, _, err := prepareLogin(Credentials{"owner@example.test", "fixture"}, &memoryStore{}, true, WithCountry("DE"), func(o *options) {
+		o.newBackend = func(gsa.AnisetteProvider, *gsa.Session) loginBackend { backendCalled = true; return nil }
+	})
+	if err == nil || backendCalled {
+		t.Fatal("invalid country reached authentication")
+	}
 }
 
 func TestNoTwoFactorCheckpointsGSABeforeICloudLogin(t *testing.T) {
