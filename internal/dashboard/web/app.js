@@ -2015,6 +2015,11 @@ function renderGlobalProxy(info) {
   globalProxyState = info || { enabled: false, configured: false, active_count: 0, summary: '未配置（走本机默认网络 / Clash）' };
   $('proxyDefaultCountry').value = globalProxyState.default_country || 'US';
   $('proxyTraceNewAccounts').checked = !!globalProxyState.trace_new_accounts;
+  const traceError = $('proxyTraceError');
+  if (traceError) {
+    traceError.textContent = globalProxyState.trace_sync_error || '';
+    traceError.hidden = !globalProxyState.trace_sync_error;
+  }
   const btn = $('proxyToggleButton');
   const label = $('proxyToggleText');
   if (btn && label) {
@@ -2062,6 +2067,7 @@ async function loadGlobalProxy() {
   try {
     const info = await api('proxy', undefined, { account: '' });
     renderGlobalProxy(info);
+    if (info.trace_sync_error) notice(info.trace_sync_error, true);
   } catch {}
 }
 $('proxyToggleButton')?.addEventListener('click', async () => {
@@ -2095,6 +2101,7 @@ $('proxyClearButton')?.addEventListener('click', async () => {
   try {
     const res = await api('proxy', { clear: true }, { account: '' });
     renderGlobalProxy(res.proxy);
+    if (res.ok === false) throw new Error(res.message || '脱敏抓包未全部同步');
     $('proxyEnabled').checked = false;
     $('proxyInput').value = '';
     notice(res.message || '已清除全局代理配置');
@@ -2118,6 +2125,7 @@ $('proxyForm')?.addEventListener('submit', async event => {
   try {
     const res = await api('proxy', { enabled, proxy: raw, default_country: $('proxyDefaultCountry').value, trace_new_accounts: $('proxyTraceNewAccounts').checked }, { account: '' });
     renderGlobalProxy(res.proxy);
+    if (res.ok === false) throw new Error(res.message || '脱敏抓包未全部同步');
     $('proxyInput').value = '';
     $('proxyDialog').close();
     notice(res.message || (enabled ? '全局代理已开启' : '全局代理已关闭'));

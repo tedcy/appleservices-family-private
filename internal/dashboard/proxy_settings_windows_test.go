@@ -217,10 +217,7 @@ func TestNewAccountCountrySurvivesDefaultChangesAndRestart(t *testing.T) {
 	if _, err := os.Stat(marker); err != nil {
 		t.Fatal("new account did not get a capture marker")
 	}
-	if _, err := os.Stat(filepath.Join(old.Dir, "onboarding-http-trace.json")); !os.IsNotExist(err) {
-		t.Fatal("existing account was enrolled in capture")
-	}
-	if err := srv.saveGlobalProxyLocked(globalProxyConfig{DefaultCountry: "US"}); err != nil {
+	if err := srv.saveGlobalProxyLocked(globalProxyConfig{DefaultCountry: "US", TraceNewAccounts: true}); err != nil {
 		t.Fatal(err)
 	}
 	// A duplicate add must not overwrite the new account's original TR target.
@@ -242,8 +239,8 @@ func TestNewAccountCountrySurvivesDefaultChangesAndRestart(t *testing.T) {
 	_, laterID := reopened.addAccount(context.Background(), credentials{AppleID: "later@example.test", Password: "synthetic"})
 	if later := reopened.lookup(laterID); later == nil {
 		t.Fatal("later account missing")
-	} else if _, err := os.Stat(filepath.Join(later.Dir, "onboarding-http-trace.json")); !os.IsNotExist(err) {
-		t.Fatal("disabled capture was enabled for a later account")
+	} else if _, err := os.Stat(filepath.Join(later.Dir, "onboarding-http-trace.json")); err != nil {
+		t.Fatal("global capture was not enabled for a later account")
 	}
 	state, err := itunesstatus.Load(restored.Dir, restored.AppleID)
 	if err != nil || state.TargetCountry != "TR" || state.Phase != "pending" || state.Onboarded {

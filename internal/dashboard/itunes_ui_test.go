@@ -73,14 +73,14 @@ const $ = id => {
     showModal() { this.open = true; }, close() { this.open = false; }});
   return elements.get(id);
 };
-let saved = {enabled:false, configured:false, default_country:'US'};
+let saved = {enabled:false, configured:false, default_country:'US'}, syncError = '';
 async function api(path, body) {
   assert.equal(path, 'proxy');
   if (!body) return {...saved};
   calls.push(body);
   if (body.clear) saved = {...saved, enabled:false, configured:false};
   else saved = {...saved, enabled:body.enabled, default_country:body.default_country, trace_new_accounts:body.trace_new_accounts};
-  return {ok:true, proxy:{...saved}};
+  return {ok:!syncError, message:syncError, proxy:{...saved, trace_sync_error:syncError}};
 }
 function notice() {} function activity() {}
 ` + string(source)[start:] + `
@@ -107,6 +107,20 @@ function notice() {} function activity() {}
   $('proxyEnabled').checked = true;
   await handlers.get('proxyForm:submit')({preventDefault(){}});
   assert.equal(calls.length, 2); // an empty proxy still cannot be enabled
+  $('proxyEnabled').checked = false;
+  syncError = '脱敏抓包未全部同步；12-account：无法写入采集标记';
+  await handlers.get('proxyForm:submit')({preventDefault(){}});
+  assert.equal($('proxyDialog').open, true);
+  assert.equal($('proxyTraceError').hidden, false);
+  assert.equal($('proxyTraceError').textContent, syncError);
+  assert.equal($('proxyTestResult').textContent, syncError);
+  saved.configured = true;
+  await handlers.get('proxyClearButton:click')();
+  assert.equal($('proxyTestResult').textContent, syncError);
+  syncError = '';
+  await handlers.get('proxyForm:submit')({preventDefault(){}});
+  assert.equal($('proxyDialog').open, false);
+  assert.equal($('proxyTraceError').hidden, true);
 })().catch(error => { console.error(error); process.exitCode = 1; });
 `
 	if output, err := exec.Command(node, "-e", script).CombinedOutput(); err != nil {

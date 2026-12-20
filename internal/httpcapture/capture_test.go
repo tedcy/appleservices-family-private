@@ -1,8 +1,10 @@
 package httpcapture
 
 import (
+	"bufio"
 	"bytes"
 	"compress/gzip"
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -15,6 +17,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 type roundTripFunc func(*http.Request) (*http.Response, error)
@@ -265,5 +268,173 @@ func TestCaptureWriteFailureDoesNotChangeHTTP(t *testing.T) {
 	response, err := Wrap(base, "login").RoundTrip(r)
 	if err != nil || !called || response.StatusCode != 204 {
 		t.Fatal("capture failure blocked business HTTP")
+	}
+}
+
+func TestLiveSubprocessObservesGlobalCaptureSwitch(t *testing.T) {
+	if os.Getenv("HTTP_CAPTURE_SWITCH_CHILD") == "1" {
+		// Construct the HTTP client before the parent creates a marker.
+		client := &http.Client{Transport: Wrap(roundTripFunc(func(*http.Request) (*http.Response, error) {
+			return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": []string{"application/json"}}, Body: io.NopCloser(strings.NewReader(`{"country":"TR","token":"private-child-token"}`)), ContentLength: -1}, nil
+		}), "storeauth")}
+		_, _ = io.WriteString(os.Stdout, "ready\n")
+		scanner := bufio.NewScanner(os.Stdin)
+		for scanner.Scan() {
+			response, err := client.Get("https://buy.itunes.apple.com/login")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err = io.Copy(io.Discard, response.Body); err != nil {
+				t.Fatal(err)
+			}
+			_ = response.Body.Close()
+			_, _ = io.WriteString(os.Stdout, "done\n")
+		}
+		return
+	}
+	account, directory := t.TempDir(), filepath.Join(t.TempDir(), "traces")
+	executable, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	command := exec.CommandContext(ctx, executable, "-test.run=^TestLiveSubprocessObservesGlobalCaptureSwitch$")
+	command.Env = append(Environment(os.Environ(), account), "HTTP_CAPTURE_SWITCH_CHILD=1")
+	input, err := command.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer input.Close()
+	output, err := command.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = command.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { cancel(); _ = command.Wait() }()
+	reader := bufio.NewReader(output)
+	if line, err := reader.ReadString('\n'); err != nil || line != "ready\n" {
+		t.Fatal("child client did not start")
+	}
+	request := func() {
+		t.Helper()
+		if _, err := io.WriteString(input, "request\n"); err != nil {
+			t.Fatal(err)
+		}
+		if line, err := reader.ReadString('\n'); err != nil || line != "done\n" {
+			t.Fatal("child HTTP did not complete")
+		}
+	}
+	request()
+	if files, _ := filepath.Glob(filepath.Join(directory, "*.jsonl")); len(files) != 0 {
+		t.Fatal("disabled child wrote a capture")
+	}
+	if err := Enable(account, directory, "TR"); err != nil {
+		t.Fatal(err)
+	}
+	first, _ := load(filepath.Join(account, markerName))
+	request()
+	_, text := readEvents(t, directory)
+	if !strings.Contains(text, `"component":"storeauth"`) || strings.Contains(text, "private-child-token") {
+		t.Fatal("running child did not safely begin capture")
+	}
+	if err := Stop(account); err != nil {
+		t.Fatal(err)
+	}
+	_, before := readEvents(t, directory)
+	request()
+	_, after := readEvents(t, directory)
+	if before != after {
+		t.Fatal("running child continued capture while disabled")
+	}
+	if err := Enable(account, directory, "TR"); err != nil {
+		t.Fatal(err)
+	}
+	second, _ := load(filepath.Join(account, markerName))
+	if second.CaptureID == first.CaptureID {
+		t.Fatal("re-enabling reused the capture session")
+	}
+	request()
+	_, text = readEvents(t, directory)
+	if !strings.Contains(text, second.CaptureID) {
+		t.Fatal("running child did not resume capture")
+	}
+	_ = input.Close()
+	if err := command.Wait(); err != nil {
+		t.Fatal("capture child failed")
+	}
+}
+
+func TestCaptureReenableRecoversLimitsAndWriteFailures(t *testing.T) {
+	for _, failure := range []string{"file-limit", "write-failure"} {
+		t.Run(failure, func(t *testing.T) {
+			account, directory := setupCapture(t)
+			path := os.Getenv(EnvKey)
+			first, _ := load(path)
+			old := getRecorder(path, first)
+			base := roundTripFunc(func(*http.Request) (*http.Response, error) {
+				return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": []string{"application/json"}}, Body: io.NopCloser(strings.NewReader(`{"country":"TR"}`)), ContentLength: -1}, nil
+			})
+			client := &http.Client{Transport: Wrap(base, "icloud")}
+			request := func() {
+				t.Helper()
+				response, err := client.Get("https://setup.icloud.com/login")
+				if err != nil {
+					t.Fatal(err)
+				}
+				_, _ = io.Copy(io.Discard, response.Body)
+				_ = response.Body.Close()
+			}
+			if failure == "file-limit" {
+				old.bytes = MaxFileBytes - 1024
+			} else if err := os.Remove(directory); err != nil {
+				t.Fatal(err)
+			}
+			request()
+			if !old.stopped {
+				t.Fatal("failure fixture did not stop capture")
+			}
+			if err := Stop(account); err != nil {
+				t.Fatal(err)
+			}
+			if err := Enable(account, directory, "TR"); err != nil {
+				t.Fatal(err)
+			}
+			second, _ := load(path)
+			old.write(map[string]any{"event": "late_old_capture"})
+			request()
+			_, text := readEvents(t, directory)
+			if first.CaptureID == second.CaptureID || !strings.Contains(text, second.CaptureID) || !strings.Contains(text, `"country":"TR"`) || strings.Contains(text, "late_old_capture") {
+				t.Fatal("capture did not safely recover in a new file")
+			}
+			markerBefore, _ := os.ReadFile(path)
+			if err := Enable(account, directory, "US"); err != nil {
+				t.Fatal(err)
+			}
+			markerAfter, _ := os.ReadFile(path)
+			if !bytes.Equal(markerBefore, markerAfter) {
+				t.Fatal("settings resave reset an existing capture")
+			}
+		})
+	}
+}
+
+func TestPreviousCaptureCannotWriteAfterReenable(t *testing.T) {
+	account, directory := setupCapture(t)
+	path := os.Getenv(EnvKey)
+	first, _ := load(path)
+	old := getRecorder(path, first)
+	if err := Stop(account); err != nil {
+		t.Fatal(err)
+	}
+	if err := Enable(account, directory, "TR"); err != nil {
+		t.Fatal(err)
+	}
+	old.write(map[string]any{"event": "late_response"})
+	_, text := readEvents(t, directory)
+	if strings.Contains(text, "late_response") {
+		t.Fatal("response from a disabled capture was persisted")
 	}
 }

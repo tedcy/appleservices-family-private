@@ -114,9 +114,6 @@ func itunesOnboardingForCountry(ctx context.Context, dir, appleID, customJSON, c
 			return control.Result{Message: "已核验开通，但状态未能保存，请重新检查", Stage: "itunes-onboard-state"}
 		}
 		msg := region + " iTunes Store 已开通"
-		if err := httpcapture.Stop(dir); err != nil {
-			msg += "；脱敏抓包停止失败，请检查账号目录写权限"
-		}
 		if !checkOnly && clearOnboardingProxyAfterITunes(dir) {
 			msg += "，已自动切回本机网络 / Clash"
 		}
@@ -203,9 +200,6 @@ func itunesOnboardingForCountry(ctx context.Context, dir, appleID, customJSON, c
 	}
 	msg := region + " iTunes Store 账单地址与无付款方式已核验开通"
 	httpcapture.Observe("itunes", "itunes-completed", info.CountryRegion)
-	if err := httpcapture.Stop(dir); err != nil {
-		msg += "；脱敏抓包停止失败，请检查账号目录写权限"
-	}
 	if clearOnboardingProxyAfterITunes(dir) {
 		msg += "，已自动切回本机网络 / Clash"
 	}

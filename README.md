@@ -8,7 +8,7 @@
 
 这个版本提供设备身份认证、Apple ID 登录、双重验证和 iCloud 登录令牌获取。
 
-新号流程支持可选的 [HTTP 脱敏抓包](docs/new-account-http-capture.md)，用于核对初始化和 iTunes 开通过程中的地区字段。
+支持对全部账号统一开启／关闭 [HTTP 脱敏抓包](docs/new-account-http-capture.md)，用于核对登录、初始化和 iTunes 流程中的地区字段。
 普通登录成功获取 `mmeAuthToken` 后结束，不恢复钥匙串，不读取密码、照片或联系人。
 可选的 Windows 验证码入口会登记设备、查询设备状态和监听 AuthKit 登录请求。
 

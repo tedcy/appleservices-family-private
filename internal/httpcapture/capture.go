@@ -4,6 +4,8 @@ package httpcapture
 
 import (
 	"bytes"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
@@ -28,10 +30,13 @@ const (
 type config struct {
 	Directory     string `json:"directory"`
 	TargetCountry string `json:"target_country"`
+	CaptureID     string `json:"capture_id,omitempty"`
 }
 
+// Enable is idempotent while a marker exists. A new marker starts a fresh
+// capture so a previous file limit or write failure cannot disable it.
 func Enable(accountDir, directory, country string) error {
-	if country != "US" && country != "TR" {
+	if country != "" && country != "US" && country != "TR" {
 		return errors.New("invalid capture country")
 	}
 	directory, err := filepath.Abs(directory)
@@ -41,8 +46,34 @@ func Enable(accountDir, directory, country string) error {
 	if err = os.MkdirAll(directory, 0700); err != nil {
 		return err
 	}
-	data, _ := json.Marshal(config{directory, country})
-	return os.WriteFile(filepath.Join(accountDir, markerName), data, 0600)
+	path := filepath.Join(accountDir, markerName)
+	if current, ok := load(path); ok && current.Directory == directory {
+		return nil
+	}
+	var id [16]byte
+	if _, err := rand.Read(id[:]); err != nil {
+		return err
+	}
+	data, _ := json.Marshal(config{Directory: directory, TargetCountry: country, CaptureID: hex.EncodeToString(id[:])})
+	file, err := os.CreateTemp(accountDir, ".http-trace-*.tmp")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(file.Name())
+	if err = file.Chmod(0600); err == nil {
+		_, err = file.Write(data)
+	}
+	if err == nil {
+		err = file.Sync()
+	}
+	closeErr := file.Close()
+	if err != nil {
+		return err
+	}
+	if closeErr != nil {
+		return closeErr
+	}
+	return os.Rename(file.Name(), path)
 }
 
 // Environment explicitly removes another account's inherited capture context.
@@ -67,7 +98,7 @@ func Environment(base []string, accountDir string) []string {
 func Stop(accountDir string) error {
 	path := filepath.Join(accountDir, markerName)
 	if c, ok := load(path); ok {
-		getRecorder(path, c).write(map[string]any{"event": "capture_completed"})
+		getRecorder(path, c).write(map[string]any{"event": "capture_disabled"})
 	}
 	err := os.Remove(path)
 	if errors.Is(err, os.ErrNotExist) {
@@ -90,7 +121,13 @@ func load(path string) (config, bool) {
 	if err != nil || len(data) > 4096 || json.Unmarshal(data, &c) != nil {
 		return c, false
 	}
-	return c, filepath.IsAbs(c.Directory) && (c.TargetCountry == "US" || c.TargetCountry == "TR")
+	if c.CaptureID != "" {
+		id, err := hex.DecodeString(c.CaptureID)
+		if err != nil || len(id) != 16 {
+			return c, false
+		}
+	}
+	return c, filepath.IsAbs(c.Directory) && (c.TargetCountry == "" || c.TargetCountry == "US" || c.TargetCountry == "TR")
 }
 
 type recorder struct {
@@ -106,9 +143,14 @@ type recorder struct {
 
 var recorders sync.Map
 
+type recorderKey struct {
+	path string
+	cfg  config
+}
+
 func getRecorder(path string, cfg config) *recorder {
 	r := &recorder{path: path, cfg: cfg}
-	actual, _ := recorders.LoadOrStore(path, r)
+	actual, _ := recorders.LoadOrStore(recorderKey{path, cfg}, r)
 	return actual.(*recorder)
 }
 
@@ -118,7 +160,7 @@ func (r *recorder) write(event map[string]any) {
 	if r.stopped {
 		return
 	}
-	if _, err := os.Stat(r.path); err != nil {
+	if current, ok := load(r.path); !ok || current != r.cfg {
 		return
 	}
 	event["timestamp"] = time.Now().UTC().Format(time.RFC3339Nano)
@@ -131,6 +173,7 @@ func (r *recorder) write(event map[string]any) {
 		event["process"] = "client"
 	}
 	event["target_country"] = r.cfg.TargetCountry
+	event["capture_id"] = r.cfg.CaptureID
 	event["schema_version"] = 1
 	data, err := json.Marshal(event)
 	if err != nil {
@@ -198,7 +241,9 @@ func Wrap(base http.RoundTripper, component string) http.RoundTripper {
 	if base == nil {
 		base = http.DefaultTransport
 	}
-	if _, enabled := load(os.Getenv(EnvKey)); !enabled {
+	// The path is passed even while disabled. Keep the wrapper installed so
+	// an already-running client's next request observes a newly created marker.
+	if !filepath.IsAbs(os.Getenv(EnvKey)) {
 		return base
 	}
 	return &transport{base, safeComponent(component)}

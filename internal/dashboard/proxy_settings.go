@@ -34,6 +34,7 @@ type globalProxyConfig struct {
 }
 
 type globalProxyPublic struct {
+	TraceSyncError   string `json:"trace_sync_error,omitempty"`
 	TraceNewAccounts bool   `json:"trace_new_accounts"`
 	DefaultCountry   string `json:"default_country"`
 	Enabled          bool   `json:"enabled"`
@@ -279,6 +280,7 @@ func (s *Server) serveGlobalProxy(w http.ResponseWriter, r *http.Request) {
 	if r.Method == "GET" {
 		s.proxyMu.Lock()
 		cfg, err := s.loadGlobalProxyLocked()
+		traceError := s.traceSyncErrorLocked()
 		s.proxyMu.Unlock()
 		if err != nil {
 			w.WriteHeader(http.StatusInternalServerError)
@@ -286,6 +288,7 @@ func (s *Server) serveGlobalProxy(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		pub := publicFromGlobalProxy(cfg)
+		pub.TraceSyncError = traceError
 		if pub.Enabled && pub.Configured {
 			pub.ActiveCount = s.activeOnboardingProxyCount()
 		}
@@ -360,7 +363,9 @@ func (s *Server) serveGlobalProxy(w http.ResponseWriter, r *http.Request) {
 		json.NewEncoder(w).Encode(map[string]any{"message": err.Error()})
 		return
 	}
+	s.syncHTTPTraceLocked(cfg.TraceNewAccounts)
 	pub := publicFromGlobalProxy(cfg)
+	pub.TraceSyncError = s.traceSyncErrorLocked()
 	effective := ""
 	if cfg.Enabled {
 		effective = cfg.RawURL
@@ -388,13 +393,18 @@ func (s *Server) serveGlobalProxy(w http.ResponseWriter, r *http.Request) {
 		msg += "；之后添加的新号默认地区：" + countryName
 	}
 	if cfg.TraceNewAccounts {
-		msg += "；之后添加的新号启用脱敏抓包"
+		msg += "；全部账号脱敏抓包已开启"
+	} else {
+		msg += "；全部账号脱敏抓包已关闭"
+	}
+	if pub.TraceSyncError != "" {
+		msg = "设置已保存，但" + pub.TraceSyncError
 	}
 	if updated > 0 {
 		msg += fmt.Sprintf("；已同步 %d 个开通中的新号", updated)
 	}
 	json.NewEncoder(w).Encode(map[string]any{
-		"ok":              true,
+		"ok":              pub.TraceSyncError == "",
 		"message":         msg,
 		"proxy":           pub,
 		"workers_updated": updated,

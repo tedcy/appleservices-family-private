@@ -60,12 +60,13 @@ type Server struct {
 	// accounts holds every registered account. The legacy single-account
 	// fields below address the account whose directory is Config.Dir, so the
 	// original one-account behaviour and its tests keep working unchanged.
-	accounts       []*Account
-	accountsMu     sync.Mutex
-	syncProfilesMu sync.Mutex
-	syncActionMu   sync.Mutex
-	proxyMu        sync.Mutex
-	recoveryStatus sync.Map
+	accounts        []*Account
+	accountsMu      sync.Mutex
+	syncProfilesMu  sync.Mutex
+	syncActionMu    sync.Mutex
+	proxyMu         sync.Mutex
+	traceSyncErrors map[string]string // guarded by proxyMu
+	recoveryStatus  sync.Map
 	// registryNote reports why the account list could not be loaded, so a
 	// failure is surfaced instead of silently presenting an empty list.
 	registryNote string
@@ -168,6 +169,13 @@ func New(config Config) (*Server, error) {
 			s.accounts = append(s.accounts, &Account{ID: entry.ID, Name: entry.Name, AppleID: entry.AppleID, Dir: entry.Dir, CreatedAt: entry.CreatedAt})
 		}
 	}
+	s.proxyMu.Lock()
+	if cfg, err := s.loadGlobalProxyLocked(); err != nil {
+		s.traceSyncErrors = map[string]string{"全局设置": err.Error()}
+	} else {
+		s.syncHTTPTraceLocked(cfg.TraceNewAccounts)
+	}
+	s.proxyMu.Unlock()
 	s.http = &http.Server{Handler: s, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second, WriteTimeout: 4 * time.Minute, IdleTimeout: 30 * time.Second, MaxHeaderBytes: 8192}
 	return s, nil
 }
@@ -293,10 +301,6 @@ func (s *Server) addAccount(ctx context.Context, creds credentials) (control.Res
 		s.accountsMu.Unlock()
 		return control.Result{Message: "无法保存新账号的默认地区"}, ""
 	}
-	var traceErr error
-	if newAccountSettings.TraceNewAccounts {
-		traceErr = httpcapture.Enable(dir, filepath.Join(s.activationRoot(), ".cache", "new-account-traces", id), newAccountSettings.DefaultCountry)
-	}
 	if proxy := publicFromGlobalProxy(newAccountSettings); proxy.Enabled && proxy.Configured {
 		_ = markOnboardingProxy(dir)
 	}
@@ -308,9 +312,10 @@ func (s *Server) addAccount(ctx context.Context, creds credentials) (control.Res
 	account := &Account{ID: entry.ID, Name: entry.Name, AppleID: entry.AppleID, Dir: entry.Dir}
 	s.accounts = append(s.accounts, account)
 	s.accountsMu.Unlock()
+	traceErr := s.syncAccountHTTPTrace(account)
 	result := s.startAccount(ctx, account, creds)
 	if traceErr != nil {
-		result.Message += "；无法建立脱敏抓包目录，本次采集未启用"
+		result.Message += "；账号 " + id + " 脱敏抓包未同步：" + traceErr.Error()
 	}
 	return result, id
 }

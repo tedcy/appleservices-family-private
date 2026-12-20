@@ -52,12 +52,14 @@ func TestTRITunesWorkerStatusAndFailures(t *testing.T) {
 	for _, tt := range []struct {
 		name, country, resultCountry string
 		ready                        bool
+		checkOnly                    bool
 		failure                      error
 		wantOK                       bool
 		wantSubmits                  int
 	}{
 		{name: "missing", wantOK: true, wantSubmits: 1},
 		{name: "already-ready", ready: true, wantOK: true},
+		{name: "already-ready-check", ready: true, checkOnly: true, wantOK: true},
 		{name: "wrong-country", country: "United States"},
 		{name: "wrong-readback", resultCountry: "United States", wantSubmits: 1},
 		{name: "rejected", failure: &icloud.StorageError{Stage: "itunes-onboard-submit-rejected", HTTPStatus: 400}, wantSubmits: 1},
@@ -69,13 +71,10 @@ func TestTRITunesWorkerStatusAndFailures(t *testing.T) {
 			}
 			f := &fakeTRStoreOnboarder{fakeUSStoreOnboarder: fakeUSStoreOnboarder{ready: tt.ready}, country: tt.country, resultCountry: tt.resultCountry, failure: tt.failure}
 			custom := `{"street1":"Custom Test Street","city":"Ankara","state":"Ankara","postal_code":"06420","phone_area_code":"532","phone_number":"7654321"}`
-			res := itunesOnboardingForCountry(context.Background(), dir, "owner@example.test", custom, "TR", false, f, nil)
+			res := itunesOnboardingForCountry(context.Background(), dir, "owner@example.test", custom, "TR", tt.checkOnly, f, nil)
 			_, markerErr := os.Stat(filepath.Join(dir, "onboarding-http-trace.json"))
-			if tt.wantOK && !os.IsNotExist(markerErr) {
-				t.Fatal("verified onboarding did not stop capture")
-			}
-			if !tt.wantOK && markerErr != nil {
-				t.Fatal("failed onboarding lost capture for retry")
+			if markerErr != nil {
+				t.Fatal("iTunes onboarding changed the global capture setting")
 			}
 			if res.OK != tt.wantOK || f.checked != 1 || f.onboarded != tt.wantSubmits {
 				t.Fatalf("unexpected worker result: %+v checked=%d submitted=%d", res, f.checked, f.onboarded)
