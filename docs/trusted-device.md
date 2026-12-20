@@ -24,6 +24,24 @@
 
 ## Windows 启动
 
+### 首次 iCloud 激活运行时
+
+使用现有的 64 位 Python 虚拟环境、Go 和 64 位 MinGW GCC 准备 NAC 组件：
+
+```powershell
+.\.venv\Scripts\python.exe tools/prepare-mac-nac.py
+```
+
+脚本下载并校验固定版本的 pypush、OpenAbsinthe 汇编与 Apple 二进制，复用或安装固定版本的 Requests/Unicorn 依赖；GCC 优先使用 `.cache/tools/w64devkit/bin/gcc.exe`，其次使用 PATH。源码与 DLL 留在 `.cache/activation-source-review`，共享运行时代码放在 `.cache/mac-nac-runtime`，通信工具默认编译到 `bin/nacexchange.exe`。
+
+如果面板后台位于版本目录，使用唯一的可选参数指定同一目录，例如：
+
+```powershell
+.\.venv\Scripts\python.exe tools/prepare-mac-nac.py --bin-dir bin/releases/0d6a471
+```
+
+每次执行都会进行离线验证（DLL 五组上游测试向量、NAC 模块与模拟器加载、通信工具启动）；已通过验证的文件直接复用。所有下载和构建通过后才发布文件；编译或子进程校验失败的诊断见 `.cache/prepare-mac-nac.log`。共享目录不安装账号硬件样本、会话或验证数据，离线探测使用临时空测试配置。准备过程不重启服务、不执行 Apple 认证或激活；运行时准备成功不代表账号已获 Apple 接受。
+
 ### 可视化面板
 
 ```powershell
