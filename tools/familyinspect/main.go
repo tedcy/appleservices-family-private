@@ -2082,7 +2082,7 @@ func ephemeralFamilyPET(ctx context.Context, native *nativeadi.Client, pushToken
 	result, err := client.Login(target.AppleID, password)
 	password = ""
 	if err != nil {
-		return "", errors.New("ephemeral FamilyKit authentication failed")
+		return "", familyAuthenticationFailure(err)
 	}
 	if result == nil || result.SessionPayload == nil {
 		return "", errors.New("ephemeral FamilyKit authentication returned no session")
