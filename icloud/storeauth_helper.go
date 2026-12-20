@@ -17,6 +17,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Laky-64/appleservices/internal/accountregion"
 	"github.com/Laky-64/appleservices/internal/backgroundexec"
 	"github.com/Laky-64/appleservices/internal/sap/cachepath"
 	"golang.org/x/net/publicsuffix"
@@ -26,6 +27,7 @@ const frameworkStoreAgent = "Configurator/2.21 (Macintosh; OS X 27.0.1; 26A434) 
 const maxHelperMessage = 1024 * 1024
 
 type storeAuthMessage struct {
+	Country                  string             `json:"country,omitempty"`
 	Version                  int                `json:"version"`
 	Type                     string             `json:"type"`
 	Email                    string             `json:"email,omitempty"`
@@ -66,6 +68,16 @@ func (s *StoreCommerceSession) InvalidateFrameworkStoreSession() {
 	}
 }
 
+// MatchesStoreCountry checks the country returned by Apple, not the UI preference.
+func (s *StoreCommerceSession) MatchesStoreCountry(country string) bool {
+	p, err := accountregion.Resolve(country)
+	if err != nil || s == nil || s.identity == nil {
+		return false
+	}
+	identifier := strings.FieldsFunc(s.identity.StoreFront, func(r rune) bool { return r == '-' || r == ',' })
+	return len(identifier) > 0 && identifier[0] == p.Storefront
+}
+
 // AuthenticateFrameworkStore runs the pinned native framework implementation in
 // a bounded child process using the host physical Store identity. Callers that
 // manage multiple accounts should prefer AuthenticateFrameworkStoreWithHardware.
@@ -81,6 +93,13 @@ func AuthenticateFrameworkStore(ctx context.Context, appleID, password, expected
 // implementation bound to an explicit per-account Mac hardware MAC/GUID so
 // separate accounts never share the host physical NIC.
 func AuthenticateFrameworkStoreWithHardware(ctx context.Context, appleID, password, expectedDSID string, hardware []byte, previous *StoreCommerceSession, codeProvider func() (string, error)) (*StoreCommerceSession, error) {
+	return AuthenticateFrameworkStoreForCountry(ctx, appleID, password, expectedDSID, hardware, previous, "US", codeProvider)
+}
+
+func AuthenticateFrameworkStoreForCountry(ctx context.Context, appleID, password, expectedDSID string, hardware []byte, previous *StoreCommerceSession, country string, codeProvider func() (string, error)) (*StoreCommerceSession, error) {
+	if _, err := accountregion.Resolve(country); err != nil {
+		return nil, &StorageError{Stage: "purchase-store-country-input"}
+	}
 	guid, mac, err := validateStoreHardware(hardware)
 	if err != nil {
 		return nil, err
@@ -110,7 +129,7 @@ func AuthenticateFrameworkStoreWithHardware(ctx context.Context, appleID, passwo
 	command.WaitDelay = 2 * time.Second
 	backgroundexec.Configure(command)
 	command.Env = storeAuthEnvironment(os.Environ(), cache)
-	request := storeAuthMessage{Version: 1, Type: "login", Email: appleID, Password: password, ExpectedDSID: expectedDSID, MACAddress: net.HardwareAddr(mac).String()}
+	request := storeAuthMessage{Version: 1, Type: "login", Email: appleID, Password: password, ExpectedDSID: expectedDSID, MACAddress: net.HardwareAddr(mac).String(), Country: country}
 	if previous.CanReuseFrameworkState(appleID, expectedDSID) && previous.frameworkGUID == guid {
 		request.State = previous.frameworkState
 	}
@@ -118,7 +137,14 @@ func AuthenticateFrameworkStoreWithHardware(ctx context.Context, appleID, passwo
 	if err != nil {
 		return nil, err
 	}
-	return importFrameworkSession(result, appleID, expectedDSID, guid)
+	session, err := importFrameworkSession(result, appleID, expectedDSID, guid)
+	if err != nil {
+		return nil, err
+	}
+	if !session.MatchesStoreCountry(country) {
+		return nil, &StorageError{Stage: "storeauth-country-mismatch"}
+	}
+	return session, nil
 }
 
 func storeAuthEnvironment(original []string, cache string) []string {
@@ -221,6 +247,8 @@ func exchangeStoreAuth(ctx context.Context, command *exec.Cmd, request storeAuth
 					stage = "purchase-store-code-required"
 				case "storeauth-account-mismatch":
 					stage = "purchase-store-account-binding"
+				case "storeauth-region-config", "storeauth-country-mismatch":
+					stage = response.Stage
 				case "storeauth-protocol", "storeauth-input", "storeauth-cookies", "storeauth-state":
 					stage = "purchase-store-helper-protocol"
 				}

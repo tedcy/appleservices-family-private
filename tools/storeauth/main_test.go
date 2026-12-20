@@ -283,6 +283,86 @@ func TestBoundedStorefrontForms(t *testing.T) {
 	}
 }
 
+func TestCountrySurvivesCodeRetryAndRejectsWrongStorefront(t *testing.T) {
+	for _, country := range []string{"US", "TR"} {
+		t.Run(country, func(t *testing.T) {
+			request := testRequest()
+			request.Country = country
+			calls := 0
+			status, output, results := runFake(t, encodeLines(request, codeRequest{Version: 1, Type: "code", Code: "123456"}), func(_ *memoryKeys, _ *trackingJar, machine fixedMachine) loginClient {
+				if machine.region.Country != country {
+					t.Fatal("country lost before client construction")
+				}
+				return fakeLogin(func(input appstore.LoginInput) (appstore.LoginOutput, error) {
+					calls++
+					if calls == 1 {
+						return appstore.LoginOutput{}, appstore.ErrAuthCodeRequired
+					}
+					if input.AuthCode != "123456" {
+						t.Fatal("code was not propagated")
+					}
+					account := testAccount()
+					account.StoreFront = machine.region.Storefront + "-1,29"
+					return appstore.LoginOutput{Account: account}, nil
+				})
+			})
+			if status != 0 || calls != 2 || len(results) != 2 || !results[1].OK || strings.Contains(output, request.Password) {
+				t.Fatal("country-specific login/code flow failed")
+			}
+			request.Country = "TR"
+			status, output, results = runFake(t, encodeLines(request), func(*memoryKeys, *trackingJar, fixedMachine) loginClient {
+				return fakeLogin(func(appstore.LoginInput) (appstore.LoginOutput, error) {
+					return appstore.LoginOutput{Account: testAccount()}, nil
+				})
+			})
+			if status == 0 || len(results) != 1 || results[0].Stage != stageCountryMismatch || strings.Contains(output, testAccount().PasswordToken) {
+				t.Fatal("wrong-country account was exported as successful")
+			}
+		})
+	}
+	request := testRequest()
+	request.Country = "FR"
+	status, _, results := runFake(t, encodeLines(request), func(*memoryKeys, *trackingJar, fixedMachine) loginClient {
+		t.Fatal("unsupported country reached login")
+		return nil
+	})
+	if status == 0 || len(results) != 1 || results[0].Stage != stageInput {
+		t.Fatal("invalid country accepted")
+	}
+}
+
+type regionRoundTrip func(*http.Request) (*http.Response, error)
+
+func (f regionRoundTrip) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestWrongCountryBagStopsBeforeCredentials(t *testing.T) {
+	request := testRequest()
+	request.Country = "TR"
+	machine, stage := validateLogin(request)
+	if stage != "" {
+		t.Fatal(stage)
+	}
+	calls := 0
+	client := appstore.NewAppStore(appstore.Args{
+		Keychain: newMemoryKeys(), Machine: machine,
+		Region: appstore.Region{Country: "TR", Locale: "tr_TR", Language: "tr-TR", BaseLanguage: "tr", TimeZone: "Europe/Istanbul", Storefront: "143480"},
+		WrapTransport: func(http.RoundTripper) http.RoundTripper {
+			return regionRoundTrip(func(r *http.Request) (*http.Response, error) {
+				calls++
+				if r.Method != "GET" || r.URL.Host != "init.itunes.apple.com" || r.URL.Query().Get("cc") != "TR" || (r.Body != nil && r.Body != http.NoBody) {
+					t.Fatal("credentials sent before a valid target-country bag")
+				}
+				body := `<plist version="1.0"><dict><key>countryCode</key><string>us</string><key>storeFrontId</key><string>143441</string></dict></plist>`
+				return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body)), ContentLength: int64(len(body))}, nil
+			})
+		},
+	})
+	_, err := client.Login(appstore.LoginInput{Email: request.Email, Password: request.Password})
+	if !errors.Is(err, appstore.ErrRegionConfig) || calls != 1 {
+		t.Fatal("wrong-country bag did not stop before authentication")
+	}
+}
+
 func TestCookieMaxAgeDoesNotRestartOnImport(t *testing.T) {
 	jar, _ := newTrackingJar()
 	origin, _ := url.Parse("https://auth.itunes.apple.com/auth/v1/native/fast/")

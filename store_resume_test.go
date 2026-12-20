@@ -5,6 +5,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net"
+	"net/http"
 	"testing"
 
 	"github.com/Laky-64/appleservices/icloud"
@@ -95,6 +97,48 @@ func TestExplicitStoreRefreshDoesNotAcceptSavedSessionWithoutPassword(t *testing
 	var failure *icloud.StorageError
 	if !errors.As(err, &failure) || failure.Stage != "purchase-store-reconnect-required" || store.loads != 1 || store.storeSaves != 1 || l.StorePurchaseSessionReady() {
 		t.Fatal("explicit refresh silently reused saved credentials")
+	}
+}
+
+func TestTRStoreCheckInvalidatesUSMemoryAndDiskSessions(t *testing.T) {
+	previous := http.DefaultTransport
+	requests := 0
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.Proxy = nil
+	transport.DialContext = func(context.Context, string, string) (net.Conn, error) {
+		requests++
+		return nil, errors.New("offline test blocked wrong-country request")
+	}
+	http.DefaultTransport = transport
+	t.Cleanup(func() { http.DefaultTransport = previous })
+	for _, inMemory := range []bool{false, true} {
+		t.Run(map[bool]string{false: "disk", true: "memory"}[inMemory], func(t *testing.T) {
+			device := syntheticAccountDevice(1, "C02TEST00001")
+			guid, hardware, err := icloud.DeriveAccountStoreHardware(device.Identifier, device.SerialNumber)
+			if err != nil {
+				t.Fatal(err)
+			}
+			data, _ := json.Marshal(map[string]any{"version": 1, "type": "result", "ok": true, "email": "owner@example.test", "dsid": "1234", "guid": guid, "token": "must-not-reuse-US-token", "storefront": "143441-1,29", "state": []byte(`{"Identifier":"synthetic-machine-state"}`)})
+			store := &commerceCheckpointStore{memoryStore: memoryStore{device: device}, data: data}
+			login := &Login{store: store, creds: Credentials{AppleID: "owner@example.test"}, client: &Client{DSID: "1234"}}
+			if inMemory {
+				login.storeCommerce, err = icloud.RestoreFrameworkStoreWithHardware(data, login.creds.AppleID, login.client.DSID, hardware)
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			_, err = login.CheckTRStoreOnboarding(context.Background(), nil)
+			var failure *icloud.StorageError
+			if !errors.As(err, &failure) || failure.Stage != "purchase-store-reconnect-required" {
+				t.Fatalf("wrong-country cache did not require a fresh login: %v", err)
+			}
+			if login.StorePurchaseSessionReady() || !login.StorePurchaseSessionNeedsReauthentication() || bytes.Contains(store.data, []byte("must-not-reuse-US-token")) || !login.storeCommerce.CanReuseFrameworkState(login.creds.AppleID, login.client.DSID) {
+				t.Fatal("wrong-country cache reused credentials or discarded the account's machine state")
+			}
+		})
+	}
+	if requests != 0 {
+		t.Fatal("wrong-country credentials reached an HTTP request")
 	}
 }
 

@@ -1,0 +1,55 @@
+// Package clientregion carries the caller's Store request environment.
+package clientregion
+
+import (
+	"errors"
+	"fmt"
+	"net/http"
+	"regexp"
+	"strings"
+)
+
+var ErrConfig = errors.New("store region configuration mismatch")
+
+// Profile is supplied by the host; it is not proof of an account's country.
+type Profile struct {
+	Country, Locale, Language, BaseLanguage, TimeZone, Storefront string
+}
+
+func (p Profile) WithDefaults() Profile {
+	if p.Country == "" {
+		return Profile{"US", "en_US", "en-US", "en", "America/New_York", "143441"}
+	}
+	return p
+}
+
+func (p Profile) Valid() bool {
+	return (p.Country == "US" || p.Country == "TR") && p.Locale != "" && p.Language != "" &&
+		p.BaseLanguage != "" && p.TimeZone != "" && regexp.MustCompile(`^[0-9]{6}$`).MatchString(p.Storefront)
+}
+
+func (p Profile) ApplyHeaders(h http.Header) {
+	h.Set("Accept-Language", p.Language+","+p.BaseLanguage+";q=0.9")
+	h.Set("X-Apple-Locale", p.Locale)
+	h.Set("X-Apple-I-Locale", p.Locale)
+	h.Set("X-Apple-I-TimeZone", p.TimeZone)
+	h.Set("X-MMe-Country", p.Country)
+	h.Set("X-Apple-Store-Front", p.Storefront)
+}
+
+func (p Profile) ApplyHeadersMap(values map[string]string) {
+	h := make(http.Header)
+	for key, value := range values {
+		h.Add(key, value)
+	}
+	p.ApplyHeaders(h)
+	clear(values)
+	for key, items := range h {
+		values[key] = strings.Join(items, ", ")
+	}
+}
+
+func (p Profile) MatchesBag(values map[string]any) bool {
+	country, ok := values["countryCode"].(string)
+	return p.Valid() && ok && strings.EqualFold(country, p.Country) && fmt.Sprint(values["storeFrontId"]) == p.Storefront
+}

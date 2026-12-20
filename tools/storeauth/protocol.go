@@ -13,6 +13,7 @@ import (
 	"strings"
 	"unicode"
 
+	"github.com/Laky-64/appleservices/internal/accountregion"
 	"github.com/majd/ipatool/v2/pkg/appstore"
 )
 
@@ -32,6 +33,8 @@ const (
 	stageState           = "storeauth-state"
 	stagePrepare         = "storeauth-prepare"
 	stageInternal        = "storeauth-internal"
+	stageCountryConfig   = "storeauth-region-config"
+	stageCountryMismatch = "storeauth-country-mismatch"
 )
 
 var (
@@ -42,6 +45,7 @@ var (
 )
 
 type loginRequest struct {
+	Country      string `json:"country,omitempty"`
 	Version      int    `json:"version"`
 	Type         string `json:"type"`
 	Email        string `json:"email"`
@@ -151,13 +155,24 @@ func (w *wire) result(result loginResult) error {
 	return err
 }
 
-type fixedMachine struct{ mac, guid string }
+type fixedMachine struct {
+	mac, guid string
+	region    accountregion.Profile
+}
 
 func (m fixedMachine) MacAddress() (string, error)    { return m.mac, nil }
 func (fixedMachine) HomeDirectory() string            { return "" }
 func (fixedMachine) ReadPassword(int) ([]byte, error) { return nil, errProtocol }
 
 func validateLogin(request loginRequest) (fixedMachine, string) {
+	country := request.Country
+	if country == "" {
+		country = "US"
+	}
+	region, err := accountregion.Resolve(country)
+	if err != nil {
+		return fixedMachine{}, stageInput
+	}
 	if request.Version != protocolVersion || request.Type != "login" ||
 		!validIdentity(request.Email) || len(request.Password) == 0 || len(request.Password) > 1024 ||
 		!dsidPattern.MatchString(request.ExpectedDSID) {
@@ -170,7 +185,7 @@ func validateLogin(request loginRequest) (fixedMachine, string) {
 	if len(request.State) != 0 && !validState(request.State) {
 		return fixedMachine{}, stageState
 	}
-	return fixedMachine{mac: mac.String(), guid: strings.ToUpper(hex.EncodeToString(mac))}, ""
+	return fixedMachine{mac: mac.String(), guid: strings.ToUpper(hex.EncodeToString(mac)), region: region}, ""
 }
 
 func validIdentity(value string) bool {
@@ -205,6 +220,15 @@ func validatedResult(request loginRequest, machine fixedMachine, account appstor
 		!storefrontPattern.MatchString(account.StoreFront) ||
 		(account.Pod != "" && !podPattern.MatchString(account.Pod)) {
 		return loginResult{}, stageAuthentication
+	}
+	country := request.Country
+	if country == "" {
+		country = "US"
+	}
+	region, err := accountregion.Resolve(country)
+	identifier := strings.FieldsFunc(account.StoreFront, func(r rune) bool { return r == '-' || r == ',' })
+	if err != nil || len(identifier) == 0 || identifier[0] != region.Storefront {
+		return loginResult{}, stageCountryMismatch
 	}
 	return loginResult{
 		OK: true, Email: account.Email, DSID: account.DirectoryServicesID,

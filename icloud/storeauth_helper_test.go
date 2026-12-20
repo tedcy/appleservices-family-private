@@ -19,6 +19,37 @@ func helperResultFixture() *storeAuthMessage {
 	return &storeAuthMessage{Version: 1, Type: "result", OK: true, Email: "owner@example.test", DSID: "1234", Token: "synthetic-token", Storefront: "143441-1,29", GUID: "001122334455", State: []byte(`{"Identifier":"0123456789abcdef"}`)}
 }
 
+func TestStoreSessionMustMatchRequestedCountry(t *testing.T) {
+	for _, country := range []string{"US", "TR"} {
+		r := helperResultFixture()
+		if country == "TR" {
+			r.Storefront = "143480-1,29"
+		}
+		s, err := importFrameworkSession(r, r.Email, r.DSID, r.GUID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !s.MatchesStoreCountry(country) {
+			t.Fatal("matching storefront rejected")
+		}
+		other := "TR"
+		if country == "TR" {
+			other = "US"
+		}
+		if s.MatchesStoreCountry(other) || s.MatchesStoreCountry("") {
+			t.Fatal("wrong-country session accepted")
+		}
+		data, err := s.PrivateCheckpoint(r.Email, r.DSID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		restored, err := restoreFrameworkCheckpoint(data, r.Email, r.DSID, r.GUID)
+		if err != nil || !restored.MatchesStoreCountry(country) {
+			t.Fatal("checkpoint lost the country returned by Apple")
+		}
+	}
+}
+
 func TestPrivateStoreCheckpointExcludesPasswordCodeAndGiftState(t *testing.T) {
 	r := helperResultFixture()
 	r.Password, r.Code = "must-not-persist-password", "123456"

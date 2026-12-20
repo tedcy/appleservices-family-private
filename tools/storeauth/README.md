@@ -35,6 +35,15 @@ the parent must still verify the subscription and current offer before submissio
 
 Failures return only an allowlisted `storeauth-*` stage and optional HTTP status.
 They never include upstream error strings, response metadata or account objects.
+The optional login `country` is `US` or `TR`; omitted values retain the legacy US
+default. The host passes the selected country for both checking and onboarding.
+The pinned dependency receives the request profile before encoding and signing:
+bag requests include `cc`, direct bags are validated and installed in the framework,
+and native locale/language and authentication headers use the selected region.
+Wrong-country bags fail with `storeauth-region-config` before credentials are sent;
+successful authentication returning another storefront fails with
+`storeauth-country-mismatch` without exporting a commerce session.
+
 Input and output are each limited to 1 MiB, state to 512 KiB, and cookie settings
 to 512 cookies. Keychain operations and cookie persistence are memory-only.
 

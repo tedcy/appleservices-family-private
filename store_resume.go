@@ -36,12 +36,23 @@ func (l *Login) accountStoreHardware() ([]byte, error) {
 // only after Apple accepts a read-only subscription request. No purchase or
 // redemption is replayed, and a restored file alone never means Store-ready.
 func (l *Login) RestoreStorePurchaseSession(ctx context.Context) (bool, error) {
+	return l.restoreStorePurchaseSessionForCountry(ctx, "")
+}
+
+func (l *Login) restoreStorePurchaseSessionForCountry(ctx context.Context, country string) (bool, error) {
 	store, ok := l.store.(protectedStorePersistence)
 	if !ok || l.needsTwoFactor || l.client == nil {
 		return false, nil
 	}
 	if l.StorePurchaseSessionReady() {
-		return true, nil
+		if country == "" || l.storeCommerce.MatchesStoreCountry(country) {
+			return true, nil
+		}
+		l.storeCommerce.InvalidateFrameworkStoreSession()
+		if err := l.saveStorePurchaseSession(); err != nil {
+			return false, &icloud.StorageError{Stage: "purchase-store-checkpoint-save"}
+		}
+		return false, nil
 	}
 	if l.storeCommerce.NeedsReauthentication() {
 		return false, nil
@@ -61,6 +72,14 @@ func (l *Login) RestoreStorePurchaseSession(ctx context.Context) (bool, error) {
 	}
 	if session.NeedsReauthentication() {
 		l.storeCommerce = session
+		return false, nil
+	}
+	if country != "" && !session.MatchesStoreCountry(country) {
+		session.InvalidateFrameworkStoreSession()
+		l.storeCommerce = session
+		if err := l.saveStorePurchaseSession(); err != nil {
+			return false, &icloud.StorageError{Stage: "purchase-store-checkpoint-save"}
+		}
 		return false, nil
 	}
 	if _, err := session.ReadSkillSubscription(ctx); err != nil {

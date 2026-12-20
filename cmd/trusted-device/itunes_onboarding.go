@@ -218,6 +218,15 @@ func saveITunesFailure(dir string, state *itunesstatus.State, message string, er
 }
 
 func itunesOnboardingErrorResult(message string, err error) control.Result {
+	var regionError *icloud.StorageError
+	if errors.As(err, &regionError) {
+		switch regionError.Stage {
+		case "storeauth-region-config":
+			message += "：Apple 返回的商店配置与所选地区不符，已在提交登录凭据前停止"
+		case "storeauth-country-mismatch":
+			message += "：Apple 返回的登录会话不属于所选地区，未保存为成功会话"
+		}
+	}
 	result := control.Result{Stage: "itunes-onboard-failed", Message: message}
 	var failure *icloud.StorageError
 	if errors.As(err, &failure) {

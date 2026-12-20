@@ -90,8 +90,15 @@ func (l *Login) CheckStoragePurchaseSession(ctx context.Context, code string) (*
 // Apple's Store-specific machine provisioning. Passwords and codes stay in
 // memory; an opt-in OS-protected store can retain the resulting session tokens.
 func (l *Login) CheckSkillStoragePurchaseSession(ctx context.Context, codeProvider func() (string, error)) (*icloud.StoreAuthenticationInfo, error) {
+	return l.checkStorePurchaseSessionForCountry(ctx, "US", codeProvider)
+}
+
+func (l *Login) checkStorePurchaseSessionForCountry(ctx context.Context, country string, codeProvider func() (string, error)) (*icloud.StoreAuthenticationInfo, error) {
 	if l.needsTwoFactor || l.client == nil {
 		return nil, errors.New("appleservices: complete iCloud login before Store authentication")
+	}
+	if l.storeCommerce.MatchesAccount(l.client.DSID) && !l.storeCommerce.MatchesStoreCountry(country) {
+		l.storeCommerce.InvalidateFrameworkStoreSession()
 	}
 	if l.storeCommerce.MatchesAccount(l.client.DSID) {
 		if _, err := l.storeCommerce.ReadSkillSubscription(ctx); err == nil {
@@ -106,12 +113,12 @@ func (l *Login) CheckSkillStoragePurchaseSession(ctx context.Context, codeProvid
 			return nil, &icloud.StorageError{Stage: "purchase-store-checkpoint-save"}
 		}
 	}
-	if restored, err := l.RestoreStorePurchaseSession(ctx); err != nil {
+	if restored, err := l.restoreStorePurchaseSessionForCountry(ctx, country); err != nil {
 		return nil, err
 	} else if restored {
 		return &icloud.StoreAuthenticationInfo{Ready: true}, nil
 	}
-	return l.authenticateSkillStoragePurchaseSession(ctx, codeProvider)
+	return l.authenticateStorePurchaseSessionForCountry(ctx, country, codeProvider)
 }
 
 // RefreshSkillStoragePurchaseSession performs a new Store authentication,
@@ -130,6 +137,10 @@ func (l *Login) RefreshSkillStoragePurchaseSession(ctx context.Context, codeProv
 }
 
 func (l *Login) authenticateSkillStoragePurchaseSession(ctx context.Context, codeProvider func() (string, error)) (*icloud.StoreAuthenticationInfo, error) {
+	return l.authenticateStorePurchaseSessionForCountry(ctx, "US", codeProvider)
+}
+
+func (l *Login) authenticateStorePurchaseSessionForCountry(ctx context.Context, country string, codeProvider func() (string, error)) (*icloud.StoreAuthenticationInfo, error) {
 	if l.creds.Password == "" {
 		return nil, &icloud.StorageError{Stage: "purchase-store-reconnect-required"}
 	}
@@ -137,7 +148,7 @@ func (l *Login) authenticateSkillStoragePurchaseSession(ctx context.Context, cod
 	if err != nil {
 		return nil, err
 	}
-	session, err := icloud.AuthenticateFrameworkStoreWithHardware(ctx, l.creds.AppleID, l.creds.Password, l.client.DSID, hardware, l.storeCommerce, codeProvider)
+	session, err := icloud.AuthenticateFrameworkStoreForCountry(ctx, l.creds.AppleID, l.creds.Password, l.client.DSID, hardware, l.storeCommerce, country, codeProvider)
 	if err != nil {
 		return nil, err
 	}

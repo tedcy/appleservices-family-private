@@ -1,0 +1,56 @@
+package store
+
+import (
+	"bytes"
+	"compress/gzip"
+	"io"
+	"net/http"
+	"strings"
+
+	"github.com/majd/ipatool/v2/internal/store/clientregion"
+	apphttp "github.com/majd/ipatool/v2/pkg/http"
+)
+
+func (b *Backend) SetRegion(p clientregion.Profile) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.region = p.WithDefaults()
+	b.bag = nil
+}
+
+// cacheRegionBag runs on both the direct bag and framework paths. Invalid
+// configuration never reaches an account credential request.
+func (b *Backend) cacheRegionBag(response *http.Response) (*http.Response, error) {
+	if response.StatusCode != http.StatusOK {
+		return response, nil
+	}
+	defer response.Body.Close()
+	var reader io.Reader = response.Body
+	if strings.EqualFold(response.Header.Get("Content-Encoding"), "gzip") {
+		decoded, err := gzip.NewReader(response.Body)
+		if err != nil {
+			return nil, clientregion.ErrConfig
+		}
+		defer decoded.Close()
+		reader = decoded
+	}
+	data, err := io.ReadAll(io.LimitReader(reader, (4<<20)+1))
+	if err != nil || len(data) > 4<<20 {
+		return nil, clientregion.ErrConfig
+	}
+	var values map[string]any
+	if apphttp.DecodePropertyList(data, &values) != nil {
+		return nil, clientregion.ErrConfig
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if !b.region.WithDefaults().MatchesBag(values) {
+		return nil, clientregion.ErrConfig
+	}
+	b.bag = values
+	response.Body = io.NopCloser(bytes.NewReader(data))
+	response.Header.Del("Content-Encoding")
+	response.Header.Del("Content-Length")
+	response.ContentLength = int64(len(data))
+	return response, nil
+}

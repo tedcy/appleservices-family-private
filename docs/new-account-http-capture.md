@@ -17,3 +17,5 @@ HTTP 数据在加密发送前、解密接收后旁路复制；正文先在内存
 继续使用 `tools/storeauth/build.ps1`。脚本在 `.cache/storeauth-http-build/` 复制固定版本 ipatool 源码，为实际出站传输增加可选包装回调，并使用临时 modfile 测试、构建；原始 Go 模块缓存保持原样。版本或补丁匹配失败会中止构建。共用采集器通过本地根模块引用，根模块和 Store 模块的 `golang.org/x/net` 因此统一至已有的 v0.59.0。
 
 单独运行 Store 模块测试时，先在该模块目录加载 `http-trace-build.ps1`，调用 `New-StoreHTTPTraceBuildModule -ProjectRoot <项目绝对目录>`，将返回路径传给 `go test -mod=readonly -modfile <返回路径> ./...`。
+
+同一构建补丁也补齐 Store 登录地区：请求使用所选 `country` 的 `cc`、storefront 和框架地区环境；直接读取的配置在校验后进入实际认证框架。构建脚本先运行固定依赖的地区回归测试。若通过现有 `APPLESERVICES_CACHE_DIR` 配置了已准备好的运行时缓存，还会执行不联网的原生框架请求测试，检查美国／土耳其请求头及签名前后正文一致性。该测试不会登录 Apple 账号。

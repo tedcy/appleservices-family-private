@@ -1,0 +1,132 @@
+package store
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"io"
+	"net"
+	"net/http"
+	"os"
+	"strings"
+	"testing"
+
+	"github.com/majd/ipatool/v2/internal/store/clientregion"
+	apphttp "github.com/majd/ipatool/v2/pkg/http"
+	"howett.net/plist"
+)
+
+type regionTestTransport func(*http.Request) (*http.Response, error)
+
+func (f regionTestTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+type regionTestSigner struct{ body []byte }
+
+func (s *regionTestSigner) Sign(data []byte) ([]byte, error) {
+	s.body = append([]byte(nil), data...)
+	return []byte{1, 2, 3}, nil
+}
+func (s *regionTestSigner) Close() error { return nil }
+
+func regionFixture(country string) clientregion.Profile {
+	if country == "TR" {
+		return clientregion.Profile{"TR", "tr_TR", "tr-TR", "tr", "Europe/Istanbul", "143480"}
+	}
+	return clientregion.Profile{"US", "en_US", "en-US", "en", "America/New_York", "143441"}
+}
+
+func regionBag(p clientregion.Profile) []byte {
+	body, _ := plist.Marshal(map[string]any{"countryCode": strings.ToLower(p.Country), "storeFrontId": p.Storefront, "language": "en-GB"}, plist.XMLFormat)
+	return body
+}
+
+func TestStoreRegionBagDirectFeedsFrameworkAndRejectsMismatch(t *testing.T) {
+	for _, country := range []string{"US", "TR"} {
+		t.Run(country, func(t *testing.T) {
+			p := regionFixture(country)
+			body := regionBag(p)
+			backend := New(nil, func() (string, error) { return "00:01:02:03:04:05", nil }, func(http.RoundTripper) http.RoundTripper {
+				return regionTestTransport(func(r *http.Request) (*http.Response, error) {
+					if r.Method != "GET" {
+						t.Fatal("bag validation sent a credential request")
+					}
+					return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(bytes.NewReader(body))}, nil
+				})
+			})
+			backend.SetRegion(p)
+			response, err := backend.Client("bag-direct").Send(apphttp.Request{Method: "GET", URL: "https://init.itunes.apple.com/bag.xml?cc=" + country}, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			read, err := io.ReadAll(response.Body)
+			_ = response.Body.Close()
+			if err != nil || !bytes.Equal(read, body) || !p.MatchesBag(backend.bag) {
+				t.Fatal("direct bag was not installed into the framework or its response changed")
+			}
+			other := "TR"
+			if country == "TR" {
+				other = "US"
+			}
+			body = regionBag(regionFixture(other))
+			_, err = backend.Client("bag-direct").Send(apphttp.Request{Method: "GET", URL: "https://init.itunes.apple.com/bag.xml?cc=" + country}, nil)
+			if !errors.Is(err, clientregion.ErrConfig) {
+				t.Fatal("wrong-country bag accepted")
+			}
+		})
+	}
+}
+
+func TestStoreRegionActualFrameworkRequest(t *testing.T) {
+	cache := os.Getenv("APPLESERVICES_CACHE_DIR")
+	if cache == "" {
+		t.Skip("prepared native runtime cache not configured")
+	}
+	t.Setenv("LOCALAPPDATA", cache)
+	t.Setenv("XDG_CACHE_HOME", cache)
+	previous := http.DefaultTransport
+	http.DefaultTransport = &http.Transport{DialContext: func(context.Context, string, string) (net.Conn, error) {
+		return nil, errors.New("offline region test blocked external HTTP")
+	}}
+	t.Cleanup(func() { http.DefaultTransport = previous })
+	for _, country := range []string{"US", "TR"} {
+		t.Run(country, func(t *testing.T) {
+			p := regionFixture(country)
+			signer := &regionTestSigner{}
+			calls := 0
+			backend := New(nil, func() (string, error) { return "00:01:02:03:04:05", nil }, func(http.RoundTripper) http.RoundTripper {
+				return regionTestTransport(func(r *http.Request) (*http.Response, error) {
+					calls++
+					body := regionBag(p)
+					if r.Method == "POST" {
+						data, _ := io.ReadAll(r.Body)
+						_ = r.Body.Close()
+						if !bytes.Equal(data, signer.body) {
+							t.Fatal("authentication body changed after signing")
+						}
+						if r.Header.Get("X-Apple-Locale") != p.Locale || r.Header.Get("X-Apple-Store-Front") != p.Storefront || r.Header.Get("X-Apple-I-TimeZone") != p.TimeZone || !strings.HasPrefix(r.Header.Get("Accept-Language"), p.Language) {
+							t.Fatal("actual framework request used another region")
+						}
+						body = []byte(`<plist version="1.0"><dict><key>status</key><integer>0</integer></dict></plist>`)
+					}
+					return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": []string{"application/x-apple-plist"}}, Body: io.NopCloser(bytes.NewReader(body))}, nil
+				})
+			})
+			backend.SetRegion(p)
+			response, err := backend.Client("bag-direct").Send(apphttp.Request{Method: "GET", URL: "https://init.itunes.apple.com/bag.xml?cc=" + country}, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, _ = io.Copy(io.Discard, response.Body)
+			_ = response.Body.Close()
+			response, err = backend.Client("authenticate").Send(apphttp.Request{Method: "POST", URL: "https://buy.itunes.apple.com/auth/v1/login", ResponseFormat: apphttp.ResponseFormatXML, ActionSigner: signer, Payload: &apphttp.XMLPayload{Content: map[string]any{"appleId": "test@example.test", "password": "test-password", "guid": "000102030405", "attempt": "1", "why": "signIn"}}}, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, _ = io.Copy(io.Discard, response.Body)
+			_ = response.Body.Close()
+			if calls != 2 {
+				t.Fatal("unexpected external requests")
+			}
+		})
+	}
+}

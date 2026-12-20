@@ -60,6 +60,7 @@ type loginFactory func(*memoryKeys, *trackingJar, fixedMachine) loginClient
 func newLoginClient(keys *memoryKeys, jar *trackingJar, machine fixedMachine) loginClient {
 	return appstore.NewAppStore(appstore.Args{
 		Keychain: keys, CookieJar: jar, Machine: machine,
+		Region:          appstore.Region{Country: machine.region.Country, Locale: machine.region.Locale, Language: machine.region.Language, BaseLanguage: machine.region.BaseLanguage, TimeZone: machine.region.TimeZone, Storefront: machine.region.Storefront},
 		WrapTransport:   func(base http.RoundTripper) http.RoundTripper { return httpcapture.Wrap(base, "storeauth") },
 		OperatingSystem: operatingsystem.New(),
 	})
@@ -227,6 +228,9 @@ func runLogin(wire *wire, factory loginFactory) int {
 		return finish(failure(stageState, nil))
 	}
 	if err != nil {
+		if errors.Is(err, appstore.ErrRegionConfig) {
+			return finish(failure(stageCountryConfig, nil))
+		}
 		return finish(failure(stageAuthentication, err))
 	}
 	response, stage := validatedResult(request, machine, result.Account)

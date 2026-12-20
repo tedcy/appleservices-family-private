@@ -10,14 +10,15 @@ import (
 
 type Profile struct {
 	Country, Locale, Language, BaseLanguage, TimeZone string
+	Storefront                                        string
 }
 
 func Resolve(country string) (Profile, error) {
 	switch country {
 	case "US":
-		return Profile{"US", "en_US", "en-US", "en", "America/New_York"}, nil
+		return Profile{"US", "en_US", "en-US", "en", "America/New_York", "143441"}, nil
 	case "TR":
-		return Profile{"TR", "tr_TR", "tr-TR", "tr", "Europe/Istanbul"}, nil
+		return Profile{"TR", "tr_TR", "tr-TR", "tr", "Europe/Istanbul", "143480"}, nil
 	default:
 		return Profile{}, errors.New("account country must be US or TR")
 	}

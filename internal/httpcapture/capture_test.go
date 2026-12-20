@@ -162,6 +162,19 @@ func TestRedactionFormatsAndUnknownFields(t *testing.T) {
 	}
 }
 
+func TestStoreCountryRoutingRemainsVisibleWithoutCredentials(t *testing.T) {
+	u, _ := url.Parse("https://init.itunes.apple.com/bag.xml?cc=TR&guid=private-guid")
+	safe := safeURL(u)
+	if !strings.Contains(safe, "cc=TR") || !strings.Contains(safe, "/bag.xml") || strings.Contains(safe, "private-guid") {
+		t.Fatal("store routing is hidden or identifier leaked")
+	}
+	h := safeHeaders(http.Header{"X-Apple-Locale": []string{"tr_TR"}, "Authorization": []string{"private-token"}})
+	raw, _ := json.Marshal(h)
+	if !bytes.Contains(raw, []byte("tr_TR")) || bytes.Contains(raw, []byte("private-token")) {
+		t.Fatal("locale is hidden or credentials leaked")
+	}
+}
+
 type errorCloser struct {
 	io.Reader
 	closed bool
