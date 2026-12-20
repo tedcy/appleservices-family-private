@@ -19,3 +19,17 @@ func (l *Login) OnboardUSStore(ctx context.Context, addr icloud.USStoreBillingAd
 	}
 	return l.storeCommerce.OnboardUSStore(ctx, addr)
 }
+
+func (l *Login) CheckTRStoreOnboarding(ctx context.Context, codeProvider func() (string, error)) (*icloud.StoreOnboardingInfo, error) {
+	if _, err := l.CheckSkillStoragePurchaseSession(ctx, codeProvider); err != nil {
+		return nil, err
+	}
+	return l.storeCommerce.CheckTRStoreOnboarding(ctx)
+}
+
+func (l *Login) OnboardTRStore(ctx context.Context, addr icloud.TRStoreBillingAddress, codeProvider func() (string, error)) (*icloud.StoreOnboardingInfo, error) {
+	if _, err := l.CheckSkillStoragePurchaseSession(ctx, codeProvider); err != nil {
+		return nil, err
+	}
+	return l.storeCommerce.OnboardTRStore(ctx, addr)
+}

@@ -10,7 +10,7 @@ import (
 
 // Store account summaries include country names in addresses and footer links
 // too. Only use the explicitly labelled account country, never a page-wide hit.
-var storeCountryLabel = regexp.MustCompile(`(?i)(?:^|\s)(?:country\s*(?:/|or)\s*region|country\s*:|国家或地区|国家/地区|國家或地區|國家/地區)\s*[:：]?\s*`)
+var storeCountryLabel = regexp.MustCompile(`(?i)(?:^|\s)(?:country\s*(?:/|or)\s*region|country\s*:|ülke\s*(?:/|veya)\s*bölge|国家或地区|国家/地区|國家或地區|國家/地區)\s*[:：]?\s*`)
 
 var storeCountries = func() map[string]language.Region {
 	names := make(map[string]language.Region)
@@ -60,6 +60,11 @@ func summaryCountry(text string) string {
 
 // StoreRegionCode also handles country names cached by older workers.
 func StoreRegionCode(country string) string {
+	if code := strings.ToUpper(strings.TrimSpace(country)); len(code) == 2 {
+		if region, err := language.ParseRegion(code); err == nil && region.IsCountry() {
+			return region.String()
+		}
+	}
 	if region, ok := storeCountries[strings.ToLower(strings.TrimSpace(country))]; ok {
 		return region.String()
 	}

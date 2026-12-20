@@ -2,8 +2,10 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/Laky-64/appleservices/icloud"
@@ -15,6 +17,92 @@ type fakeUSStoreOnboarder struct {
 	onboarded int
 	ready     bool
 	lastAddr  icloud.USStoreBillingAddress
+}
+
+type fakeTRStoreOnboarder struct {
+	fakeUSStoreOnboarder
+	country, resultCountry string
+	failure                error
+}
+
+func (f *fakeTRStoreOnboarder) CheckTRStoreOnboarding(context.Context, func() (string, error)) (*icloud.StoreOnboardingInfo, error) {
+	f.checked++
+	country := f.country
+	if country == "" {
+		country = "Turkey"
+	}
+	return &icloud.StoreOnboardingInfo{Ready: f.ready, CountryRegion: country, PaymentType: "None"}, nil
+}
+
+func (f *fakeTRStoreOnboarder) OnboardTRStore(_ context.Context, addr icloud.TRStoreBillingAddress, _ func() (string, error)) (*icloud.StoreOnboardingInfo, error) {
+	f.onboarded++
+	f.lastAddr = addr
+	if f.failure != nil {
+		return nil, f.failure
+	}
+	country := f.resultCountry
+	if country == "" {
+		country = "Turkey"
+	}
+	return &icloud.StoreOnboardingInfo{Ready: true, CountryRegion: country, PaymentType: "None"}, nil
+}
+
+func TestTRITunesWorkerStatusAndFailures(t *testing.T) {
+	for _, tt := range []struct {
+		name, country, resultCountry string
+		ready                        bool
+		failure                      error
+		wantOK                       bool
+		wantSubmits                  int
+	}{
+		{name: "missing", wantOK: true, wantSubmits: 1},
+		{name: "already-ready", ready: true, wantOK: true},
+		{name: "wrong-country", country: "United States"},
+		{name: "wrong-readback", resultCountry: "United States", wantSubmits: 1},
+		{name: "rejected", failure: &icloud.StorageError{Stage: "itunes-onboard-submit-rejected", HTTPStatus: 400}, wantSubmits: 1},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := t.TempDir()
+			f := &fakeTRStoreOnboarder{fakeUSStoreOnboarder: fakeUSStoreOnboarder{ready: tt.ready}, country: tt.country, resultCountry: tt.resultCountry, failure: tt.failure}
+			custom := `{"street1":"Custom Test Street","city":"Ankara","state":"Ankara","postal_code":"06420","phone_area_code":"532","phone_number":"7654321"}`
+			res := itunesOnboardingForCountry(context.Background(), dir, "owner@example.test", custom, "TR", false, f, nil)
+			if res.OK != tt.wantOK || f.checked != 1 || f.onboarded != tt.wantSubmits {
+				t.Fatalf("unexpected worker result: %+v checked=%d submitted=%d", res, f.checked, f.onboarded)
+			}
+			state, err := itunesstatus.Load(dir, "owner@example.test")
+			if err != nil || state.TargetCountry != "TR" || state.Onboarded != tt.wantOK {
+				t.Fatalf("incorrect target cache: %+v %v", state, err)
+			}
+			if !tt.wantOK && (state.Phase != "blocked" || state.Message == "") {
+				t.Fatal("failure was left in progress or lost its diagnostic")
+			}
+			if tt.failure != nil && !strings.Contains(state.Message, "submit-rejected") {
+				t.Fatal("error stage not retained")
+			}
+			if tt.wantSubmits > 0 && f.lastAddr.Street1 != "Custom Test Street" {
+				t.Fatal("custom address was not applied")
+			}
+		})
+	}
+}
+
+func TestTRITunesCheckDoesNotSubmitOrChangeProxy(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("APPLESERVICES_SOCKS_PROXY", "fixture")
+	legacy := &itunesstatus.State{AppleID: "owner@example.test", Onboarded: true, Phase: "ready", CountryRegion: "United States"}
+	if err := legacy.Save(dir); err != nil {
+		t.Fatal(err)
+	}
+	f := &fakeTRStoreOnboarder{}
+	res := itunesOnboardingForCountry(context.Background(), dir, "owner@example.test", "", "TR", true, f, nil)
+	state, err := itunesstatus.Load(dir, "owner@example.test")
+	if !res.OK || err != nil || state.Onboarded || state.TargetCountry != "TR" || state.Phase != "missing" || f.onboarded != 0 || os.Getenv("APPLESERVICES_SOCKS_PROXY") != "fixture" {
+		t.Fatalf("read-only TR check failed: %+v %+v %v", res, state, err)
+	}
+	raw, _ := json.Marshal(state)
+	if strings.Contains(string(raw), "fixture") {
+		t.Fatal("network credentials leaked to status")
+	}
 }
 
 func (f *fakeUSStoreOnboarder) CheckUSStoreOnboarding(context.Context, func() (string, error)) (*icloud.StoreOnboardingInfo, error) {

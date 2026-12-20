@@ -34,6 +34,12 @@
 
 账号目录存在并通过绑定检查的 `icloud-accepted.json` 时，侧栏会显示“iCloud 已激活”。即使该账号后台已停止，面板仍允许用 accepted MME checkpoint 和本账号 native ADI 实时读取当前配额与可购方案；购买会话、验证码和设备列表仍要求运行中的 worker。
 后台使用 `internal/control` 的随机端口和独立控制凭据；面板代理命令，不把后台凭据发送到浏览器。
+
+“iTunes Store”卡片支持美国、土耳其，默认按已识别地区预选，未知地区默认美国。检查与开通按所选地区执行；发现账号实际地区不符时停止并提示先完成官方转区。本功能完善商店账单资料，不执行账号转区或订阅购买。
+
+土区账单样本参考 [1ktools 地址生成器](https://1ktools.com/zh-cn/tools/developer/turkey-address-generator)的字段格式在本地生成，不调用第三方地址 API。省市和邮编前缀保持对应；电话生成土区格式。与美区一样，可通过开通动作的 `note` JSON 覆盖地址字段。土区控制动作为 `itunes-check-tr`、`itunes-onboard-tr`；原美区动作保持兼容。
+
+`itunes-store-status.json` 的 `target_country` 标记此次检查的目标（`US` / `TR`），旧记录按美国解释。提交后必须通过 Apple 账户资料回读确认地区与账单；额外条款、付款要求、表单变化和网络失败会显示阶段，不自动重复提交。生成资料和离线表单测试不代表 Apple 已接受真实开通，需在面板发起并核验结果。
 两个监听器都只绑定 `127.0.0.1`，所有操作要求随机令牌，拒绝跨来源和非本机主机名请求。
 面板不读取照片、联系人、钥匙串或 iMessage。
 

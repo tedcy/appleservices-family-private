@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -17,6 +18,11 @@ import (
 type usStoreOnboarder interface {
 	CheckUSStoreOnboarding(context.Context, func() (string, error)) (*icloud.StoreOnboardingInfo, error)
 	OnboardUSStore(context.Context, icloud.USStoreBillingAddress, func() (string, error)) (*icloud.StoreOnboardingInfo, error)
+}
+
+type trStoreOnboarder interface {
+	CheckTRStoreOnboarding(context.Context, func() (string, error)) (*icloud.StoreOnboardingInfo, error)
+	OnboardTRStore(context.Context, icloud.TRStoreBillingAddress, func() (string, error)) (*icloud.StoreOnboardingInfo, error)
 }
 
 var resolveUSOnboardingAddress = icloud.FetchAddrToolUSBillingAddress
@@ -41,6 +47,29 @@ func clearOnboardingProxyAfterITunes(dir string) bool {
 }
 
 func itunesOnboardingAction(ctx context.Context, dir, appleID, customJSON string, checkOnly bool, client usStoreOnboarder, code func() (string, error)) control.Result {
+	return itunesOnboardingForCountry(ctx, dir, appleID, customJSON, "US", checkOnly, client, code)
+}
+
+func itunesOnboardingForCountry(ctx context.Context, dir, appleID, customJSON, country string, checkOnly bool, client any, code func() (string, error)) control.Result {
+	var check func(context.Context, func() (string, error)) (*icloud.StoreOnboardingInfo, error)
+	var onboard func(context.Context, icloud.USStoreBillingAddress, func() (string, error)) (*icloud.StoreOnboardingInfo, error)
+	region := "美区"
+	switch country {
+	case "US":
+		if c, ok := client.(usStoreOnboarder); ok {
+			check, onboard = c.CheckUSStoreOnboarding, c.OnboardUSStore
+		}
+	case "TR":
+		region = "土区"
+		if c, ok := client.(trStoreOnboarder); ok {
+			check, onboard = c.CheckTRStoreOnboarding, c.OnboardTRStore
+		}
+	default:
+		return control.Result{Message: "不支持此 iTunes Store 地区", Stage: "itunes-onboard-country-input"}
+	}
+	if check == nil {
+		return control.Result{Message: "请重新连接账号加载" + region + " iTunes 开通协议", Stage: "worker-upgrade-required"}
+	}
 	state, err := itunesstatus.Load(dir, appleID)
 	if err != nil {
 		if !os.IsNotExist(err) {
@@ -48,28 +77,41 @@ func itunesOnboardingAction(ctx context.Context, dir, appleID, customJSON string
 		}
 		state = &itunesstatus.State{AppleID: appleID}
 	}
+	state.TargetCountry = country
+	state.Onboarded = false
 	state.Phase = "checking"
 	state.Message = "正在检查"
-	_ = state.Save(dir)
+	if err := state.Save(dir); err != nil {
+		return control.Result{Message: "无法保存 iTunes Store 检查状态", Stage: "itunes-onboard-state"}
+	}
 
 	queryCtx, done := context.WithTimeout(ctx, 170*time.Second)
 	defer done()
 
-	info, err := client.CheckUSStoreOnboarding(queryCtx, code)
+	info, err := check(queryCtx, code)
 	if err != nil || info == nil {
+		return saveITunesFailure(dir, state, region+" iTunes Store 状态检查未完成", err)
+	}
+	state.CountryRegion, state.PaymentType = info.CountryRegion, info.PaymentType
+	if actual := icloud.StoreRegionCode(info.CountryRegion); actual != "" && actual != country {
 		state.Phase = "blocked"
-		state.Message = "检查失败"
+		state.Message = "账号当前地区为 " + info.CountryRegion + "，与所选" + region + "不一致；请先在 Apple 官方客户端完成转区"
 		_ = state.Save(dir)
-		return itunesOnboardingErrorResult("美区 iTunes Store 状态检查未完成", err)
+		return control.Result{Message: state.Message, Stage: "itunes-onboard-country-mismatch", StoreOnboarding: info}
 	}
 	if info.Ready {
+		if icloud.StoreRegionCode(info.CountryRegion) != country {
+			return saveITunesFailure(dir, state, region+" iTunes Store 地区尚未确认", nil)
+		}
 		state.Onboarded = true
 		state.Phase = "ready"
 		state.CountryRegion = info.CountryRegion
 		state.PaymentType = info.PaymentType
 		state.Message = "已开通"
-		_ = state.Save(dir)
-		msg := "美区 iTunes Store 已开通"
+		if err := state.Save(dir); err != nil {
+			return control.Result{Message: "已核验开通，但状态未能保存，请重新检查", Stage: "itunes-onboard-state"}
+		}
+		msg := region + " iTunes Store 已开通"
 		if !checkOnly && clearOnboardingProxyAfterITunes(dir) {
 			msg += "，已自动切回本机网络 / Clash"
 		}
@@ -82,26 +124,29 @@ func itunesOnboardingAction(ctx context.Context, dir, appleID, customJSON string
 		state.PaymentType = info.PaymentType
 		state.Message = "未开通"
 		_ = state.Save(dir)
-		return control.Result{OK: true, Stage: "itunes-onboard-missing", Message: "美区 iTunes Store 未开通", StoreOnboarding: info}
+		return control.Result{OK: true, Stage: "itunes-onboard-missing", Message: region + " iTunes Store 未开通", StoreOnboarding: info}
 	}
 
-	addr, err := resolveUSOnboardingAddress(queryCtx)
+	var addr icloud.USStoreBillingAddress
+	if country == "TR" {
+		addr, err = icloud.GenerateTRStoreBillingAddress("")
+	} else {
+		addr, err = resolveUSOnboardingAddress(queryCtx)
+	}
 	if err != nil {
-		state.Phase = "blocked"
-		state.Message = "未开通"
-		_ = state.Save(dir)
-		return itunesOnboardingErrorResult("无法从 addrtool.com 生成美区账单地址", err)
+		return saveITunesFailure(dir, state, region+"账单地址生成失败", err)
 	}
 	if strings.TrimSpace(customJSON) != "" {
 		var custom icloud.USStoreBillingAddress
 		if json.Unmarshal([]byte(customJSON), &custom) != nil {
-			state.Phase = "blocked"
-			state.Message = "未开通"
-			_ = state.Save(dir)
-			return control.Result{Stage: "itunes-onboard-address-input", Message: "美区账单地址参数格式无效"}
+			return saveITunesFailure(dir, state, region+"账单地址参数格式无效", &icloud.StorageError{Stage: "itunes-onboard-address-input"})
 		}
 		if custom.State != "" && custom.City == "" && custom.PostalCode == "" && custom.PhoneAreaCode == "" {
-			if stateAddr, stateErr := icloud.GenerateAddrToolUSBillingAddress(custom.State); stateErr == nil {
+			generate := icloud.GenerateAddrToolUSBillingAddress
+			if country == "TR" {
+				generate = icloud.GenerateTRStoreBillingAddress
+			}
+			if stateAddr, stateErr := generate(custom.State); stateErr == nil {
 				addr = stateAddr
 			}
 		}
@@ -134,13 +179,12 @@ func itunesOnboardingAction(ctx context.Context, dir, appleID, customJSON string
 		}
 	}
 
-	info, err = client.OnboardUSStore(queryCtx, addr, code)
-	if err != nil {
-		state.Onboarded = false
-		state.Phase = "blocked"
-		state.Message = "未开通"
-		_ = state.Save(dir)
-		return itunesOnboardingErrorResult("美区 iTunes Store 开通未完成", err)
+	info, err = onboard(queryCtx, addr, code)
+	if err != nil || info == nil || !info.Ready || icloud.StoreRegionCode(info.CountryRegion) != country {
+		if err == nil {
+			return saveITunesFailure(dir, state, region+" iTunes Store 开通尚未通过回读验证", &icloud.StorageError{Stage: "itunes-onboard-summary-incomplete"})
+		}
+		return saveITunesFailure(dir, state, region+" iTunes Store 开通未完成", err)
 	}
 	state.Onboarded = true
 	state.Phase = "ready"
@@ -149,12 +193,25 @@ func itunesOnboardingAction(ctx context.Context, dir, appleID, customJSON string
 		state.PaymentType = info.PaymentType
 	}
 	state.Message = "已开通"
-	_ = state.Save(dir)
-	msg := "美区 iTunes Store 账单地址与无付款方式已核验开通"
+	if err := state.Save(dir); err != nil {
+		return control.Result{Message: "已核验开通，但状态未能保存，请重新检查", Stage: "itunes-onboard-state"}
+	}
+	msg := region + " iTunes Store 账单地址与无付款方式已核验开通"
 	if clearOnboardingProxyAfterITunes(dir) {
 		msg += "，已自动切回本机网络 / Clash"
 	}
 	return control.Result{OK: true, Stage: "itunes-onboard-completed", Message: msg, StoreOnboarding: info}
+}
+
+func saveITunesFailure(dir string, state *itunesstatus.State, message string, err error) control.Result {
+	result := itunesOnboardingErrorResult(message, err)
+	state.Onboarded, state.Phase = false, "blocked"
+	state.Message = result.Message + " · " + result.Stage
+	if result.HTTPStatus != 0 {
+		state.Message += " · HTTP " + strconv.Itoa(result.HTTPStatus)
+	}
+	_ = state.Save(dir)
+	return result
 }
 
 func itunesOnboardingErrorResult(message string, err error) control.Result {

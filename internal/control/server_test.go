@@ -11,6 +11,40 @@ import (
 	"time"
 )
 
+func TestTurkishITunesActionsAreForwardedWithOnboardingTimeout(t *testing.T) {
+	server, err := New(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer server.Close()
+	for _, action := range []string{"itunes-check-tr", "itunes-onboard-tr"} {
+		t.Run(action, func(t *testing.T) {
+			received := make(chan bool, 1)
+			go func() {
+				select {
+				case command := <-server.Commands:
+					deadline, ok := command.Context.Deadline()
+					received <- ok && time.Until(deadline) > 170*time.Second && command.Action.Action == action
+					command.Reply <- Result{OK: true}
+				case <-time.After(3 * time.Second):
+					received <- false
+				}
+			}()
+			request, _ := http.NewRequest("POST", server.Record.URL+"/action", bytes.NewBufferString(`{"action":"`+action+`"}`))
+			request.Header.Set("X-Control-Token", server.Record.Token)
+			response, err := http.DefaultClient.Do(request)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer response.Body.Close()
+			var result Result
+			if err := json.NewDecoder(response.Body).Decode(&result); err != nil || !result.OK || !<-received {
+				t.Fatal("TR action was rejected or received the short default timeout")
+			}
+		})
+	}
+}
+
 func TestControlRequiresLocalHostSecretAndNoBrowserOrigin(t *testing.T) {
 	server, err := New(t.TempDir())
 	if err != nil {

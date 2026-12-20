@@ -1317,13 +1317,13 @@ func run() (runErr error) {
 			return control.Result{OK: true, Message: "实时验证码已在同一 Store 会话中通过；未提交购买", StoreAuthentication: info}
 		}
 
-		if action == "itunes-check-us" || action == "itunes-onboard-us" {
-			onboarder, ok := active.(usStoreOnboarder)
-			if !ok {
-				return control.Result{Message: "请重新连接账号加载美区 iTunes 开通协议", Stage: "worker-upgrade-required"}
+		if action == "itunes-check-us" || action == "itunes-onboard-us" || action == "itunes-check-tr" || action == "itunes-onboard-tr" {
+			country := "US"
+			if strings.HasSuffix(action, "-tr") {
+				country = "TR"
 			}
-			res := itunesOnboardingAction(actionCtx, *dir, appleID, commandNote, action == "itunes-check-us", onboarder, func() (string, error) { return generateCode(actionCtx) })
-			if action == "itunes-onboard-us" && res.OK && res.Stage == "itunes-onboard-completed" && status.State == "refresh_failed" {
+			res := itunesOnboardingForCountry(actionCtx, *dir, appleID, commandNote, country, strings.HasPrefix(action, "itunes-check-"), active, func() (string, error) { return generateCode(actionCtx) })
+			if strings.HasPrefix(action, "itunes-onboard-") && res.OK && res.Stage == "itunes-onboard-completed" && status.State == "refresh_failed" {
 				renew()
 			}
 			return res

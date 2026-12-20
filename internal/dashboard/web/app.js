@@ -817,8 +817,26 @@ function renderSecurityQuestions(view, ready) {
 }
 
 const storeRegionNames = new Intl.DisplayNames(['zh-CN'], { type: 'region', fallback: 'none' });
-const shortStoreRegions = { US: '美区', CN: '中国大陆', HK: '港区', TW: '台区', JP: '日区', GB: '英区', DE: '德区', KR: '韩区' };
+const shortStoreRegions = { US: '美区', TR: '土区', CN: '中国大陆', HK: '港区', TW: '台区', JP: '日区', GB: '英区', DE: '德区', KR: '韩区' };
 let checkingStoreFor = '';
+let itunesCountryAccount = '', itunesCountryChoice = '';
+
+function itunesTargetCountry(view) {
+  if (itunesCountryAccount !== view.selected) {
+    itunesCountryAccount = view.selected;
+    itunesCountryChoice = '';
+  }
+  return itunesCountryChoice || (view.store_region_code === 'TR' ? 'TR' : 'US');
+}
+
+function itunesStateForCountry(view, country) {
+  const state = view.itunes_store;
+  return state && (state.target_country || 'US') === country ? state : null;
+}
+
+function itunesAction(kind, view) {
+  return 'itunes-' + kind + '-' + itunesTargetCountry(view).toLowerCase();
+}
 
 function renderStoreRegion(view, online, working) {
   const button = $('storeRegion');
@@ -883,7 +901,17 @@ function render(view) {
   $('primaryMailEnsure').disabled = busy || !online || !view.control_ready || mailWorking;
   $('primaryMailEnsure').hidden = mail?.phase === 'ready' || !!mail?.submitted;
   $('primaryMailEnsure').textContent = mail?.auto_create ? '继续检查并创建' : '检查并创建邮箱';
-  const itunes = view.itunes_store, itunesReady = !!itunes?.onboarded || itunes?.phase === 'ready', itunesWorking = itunes?.phase === 'checking' && online && Date.now() - Date.parse(itunes?.updated_at || '') < 120000;
+  const itunesCountry = itunesTargetCountry(view), itunes = itunesStateForCountry(view, itunesCountry), itunesReady = !!itunes?.onboarded || itunes?.phase === 'ready', itunesWorking = itunes?.phase === 'checking' && online && Date.now() - Date.parse(itunes?.updated_at || '') < 120000;
+  $('itunesStoreCountry').value = itunesCountry;
+  $('itunesStoreCountry').disabled = busy || itunesWorking;
+  const itunesResult = $('itunesStoreResult');
+  if (itunesResult.dataset.account !== selectedAccount || itunesResult.dataset.country !== itunesCountry) {
+    itunesResult.textContent = '';
+    itunesResult.dataset.account = selectedAccount;
+    itunesResult.dataset.country = itunesCountry;
+  }
+  if (itunes?.phase === 'blocked' && !itunesResult.textContent) itunesResult.textContent = itunes.message || '开通未完成，请重新检查状态。';
+  itunesResult.hidden = !itunesResult.textContent;
   renderStoreRegion(view, online, itunesWorking);
   const itunesBadge = $('itunesStoreBadge');
   if (itunesBadge) {
@@ -893,6 +921,7 @@ function render(view) {
   }
   if ($('itunesStoreCheck')) $('itunesStoreCheck').disabled = busy || !online || !view.control_ready || itunesWorking;
   if ($('itunesStoreOnboard')) {
+    $('itunesStoreOnboard').textContent = itunesCountry === 'TR' ? '开通土区 iTunes' : '开通美区 iTunes';
     $('itunesStoreOnboard').hidden = itunesReady;
     $('itunesStoreOnboard').disabled = busy || !online || !view.control_ready || itunesWorking;
   }
@@ -1219,6 +1248,13 @@ async function action(name, extra = {}, options = {}) {
   if (current && current.selected === selectedAccount) render(current);
   try {
     const result = await api('action', { action: name, ...extra }, { account: actionAccount });
+    if (name.startsWith('itunes-') && actionAccount === selectedAccount) {
+      const output = $('itunesStoreResult');
+      output.dataset.account = actionAccount;
+      output.dataset.country = name.endsWith('-tr') ? 'TR' : 'US';
+      output.textContent = (result.message || 'iTunes Store 操作未完成') + (result.stage ? ' · ' + result.stage : '') + (result.http_status ? ' · HTTP ' + result.http_status : '');
+      output.hidden = false;
+    }
     if (name.startsWith('app-password-') && current && actionAccount === selectedAccount && actionPID === (current.status?.pid || 0)) {
       current.app_password = result.app_password || {state: result.ok ? 'unknown' : 'failed', message: result.message || '应用专用密码状态尚未确认'};
     }
@@ -1340,6 +1376,13 @@ async function action(name, extra = {}, options = {}) {
     return result;
   } catch (error) {
     if (options.autoKey) { autoRefreshState.set(options.autoKey, 'failed'); markAutoRefreshAttempt(options.autoKey, 'failed'); }
+    if (name.startsWith('itunes-') && actionAccount === selectedAccount) {
+      const output = $('itunesStoreResult');
+      output.dataset.account = actionAccount;
+      output.dataset.country = name.endsWith('-tr') ? 'TR' : 'US';
+      output.textContent = error.message;
+      output.hidden = false;
+    }
     if (name === 'gift-redeem' && !giftResponseReceived && actionAccount === selectedAccount && actionPID === (current?.status?.pid || 0)) {
       $('giftResult').textContent = '兑换结果未确认，请核对官方账户余额后再操作；不会自动重试。';
     }
@@ -1369,7 +1412,7 @@ async function checkStoreRegion(event) {
   if (busy || !selectedAccount || current?.selected !== selectedAccount || $('itunesStoreCheck').disabled) return;
   checkingStoreFor = selectedAccount;
   try {
-    await action('itunes-check-us', {}, { regionOnly: event.currentTarget === $('storeRegion') });
+    await action(itunesAction('check', current), {}, { regionOnly: event.currentTarget === $('storeRegion') });
   } finally {
     checkingStoreFor = '';
     if (current?.selected === selectedAccount) render(current);
@@ -1377,7 +1420,11 @@ async function checkStoreRegion(event) {
 }
 $('storeRegion').addEventListener('click', checkStoreRegion);
 $('itunesStoreCheck').addEventListener('click', checkStoreRegion);
-$('itunesStoreOnboard')?.addEventListener('click', () => action('itunes-onboard-us').finally(loadGlobalProxy));
+$('itunesStoreOnboard')?.addEventListener('click', () => action(itunesAction('onboard', current)).finally(loadGlobalProxy));
+$('itunesStoreCountry').addEventListener('change', event => {
+  itunesCountryChoice = event.target.value;
+  if (current) render(current);
+});
 $('appPasswordEnsure').addEventListener('click', () => {
   if (!$('appPasswordEnsure').disabled && current?.selected === selectedAccount) action('app-password-ensure');
 });
@@ -1970,7 +2017,7 @@ function renderGlobalProxy(info) {
     if (active) {
       const suffix = globalProxyState.active_count > 0 ? ` (${globalProxyState.active_count}个开通中)` : '';
       label.textContent = '新号代理 · ' + (globalProxyState.host || '已开启') + suffix;
-      btn.title = '新号自动代理已开启：' + (globalProxyState.summary || '') + '（仅对添加的新账号生效，开完美区 iTunes 自动切回本机 Clash）';
+      btn.title = '新号自动代理已开启：' + (globalProxyState.summary || '') + '（仅对添加的新账号生效，开完所选地区 iTunes 自动切回本机 Clash）';
     } else if (globalProxyState.configured) {
       label.textContent = '新号代理 · 已关闭';
       btn.title = '已保存代理（' + (globalProxyState.summary || '') + '），当前已关闭并走本机 Clash（点击开启）';

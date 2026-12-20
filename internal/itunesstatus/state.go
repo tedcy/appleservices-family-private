@@ -1,4 +1,4 @@
-// Package itunesstatus persists the redacted per-account US iTunes Store
+// Package itunesstatus persists the redacted per-account iTunes Store
 // onboarding status without storing credentials, tokens, or raw Apple HTML.
 package itunesstatus
 
@@ -14,6 +14,7 @@ import (
 const statusFileName = "itunes-store-status.json"
 
 type State struct {
+	TargetCountry string    `json:"target_country,omitempty"`
 	AppleID       string    `json:"apple_id"`
 	Onboarded     bool      `json:"onboarded"`
 	Phase         string    `json:"phase"`
@@ -31,6 +32,12 @@ func Load(dir, appleID string) (*State, error) {
 	var s State
 	if json.Unmarshal(data, &s) != nil || strings.TrimSpace(appleID) == "" || !strings.EqualFold(strings.TrimSpace(appleID), s.AppleID) {
 		return nil, errors.New("iTunes Store 状态账号绑定无效")
+	}
+	if s.TargetCountry == "" {
+		s.TargetCountry = "US"
+	}
+	if s.TargetCountry != "US" && s.TargetCountry != "TR" {
+		return nil, errors.New("iTunes Store 目标地区无效")
 	}
 	switch s.Phase {
 	case "pending", "checking", "ready", "missing", "blocked":

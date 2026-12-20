@@ -217,6 +217,17 @@ func (s *StoreCommerceSession) onboardingRequest(ctx context.Context, method, en
 // without mutating any billing information and reports whether US iTunes Store
 // onboarding is already complete.
 func (s *StoreCommerceSession) CheckUSStoreOnboarding(ctx context.Context) (*StoreOnboardingInfo, error) {
+	return s.CheckStoreOnboarding(ctx, "US")
+}
+
+func (s *StoreCommerceSession) CheckTRStoreOnboarding(ctx context.Context) (*StoreOnboardingInfo, error) {
+	return s.CheckStoreOnboarding(ctx, "TR")
+}
+
+func (s *StoreCommerceSession) CheckStoreOnboarding(ctx context.Context, country string) (*StoreOnboardingInfo, error) {
+	if storeCountryName(country) == "" {
+		return nil, onboardingFailure("country-input")
+	}
 	if s == nil || s.identity == nil || s.client == nil || !s.MatchesAccount(s.identity.DSID) || s.identity.GUID == "" {
 		return nil, onboardingFailure("session")
 	}
@@ -235,10 +246,14 @@ func (s *StoreCommerceSession) CheckUSStoreOnboarding(ctx context.Context) (*Sto
 	if finalURL != nil && strings.Contains(strings.ToLower(finalURL.Path), "signupwizard") {
 		return &StoreOnboardingInfo{Ready: false, State: "missing"}, nil
 	}
-	return parseUSAccountSummaryStatus(summaryHTML, s.frameworkEmail)
+	return parseStoreAccountSummaryStatus(summaryHTML, s.frameworkEmail, country)
 }
 
 func parseUSAccountSummaryStatus(data []byte, expectedEmail string) (*StoreOnboardingInfo, error) {
+	return parseStoreAccountSummaryStatus(data, expectedEmail, "US")
+}
+
+func parseStoreAccountSummaryStatus(data []byte, expectedEmail, country string) (*StoreOnboardingInfo, error) {
 	doc, err := html.Parse(bytes.NewReader(data))
 	if err != nil {
 		return nil, onboardingFailure("summary-page")
@@ -248,7 +263,7 @@ func parseUSAccountSummaryStatus(data []byte, expectedEmail string) (*StoreOnboa
 	if strings.Contains(lower, "welcome to the app store") || strings.Contains(lower, "not yet been used with the itunes store") {
 		return &StoreOnboardingInfo{Ready: false, State: "missing"}, nil
 	}
-	if !strings.Contains(lower, "account settings") && !strings.Contains(text, "账户设置") && !strings.Contains(text, "帳號設定") {
+	if !strings.Contains(lower, "account settings") && !strings.Contains(text, "账户设置") && !strings.Contains(text, "帳號設定") && !strings.Contains(billingText(text), "hesap ayarlari") && !strings.Contains(billingText(text), "hesap bilgileri") {
 		return &StoreOnboardingInfo{Ready: false, State: "missing"}, nil
 	}
 	if expectedEmail != "" {
@@ -267,16 +282,19 @@ func parseUSAccountSummaryStatus(data []byte, expectedEmail string) (*StoreOnboa
 		}
 	}
 	info := &StoreOnboardingInfo{State: "missing", CountryRegion: summaryCountry(text)}
-	if strings.Contains(lower, "no credit card on file") || strings.Contains(lower, "payment type: none") {
+	if strings.Contains(lower, "no credit card on file") || strings.Contains(lower, "payment type: none") || strings.Contains(billingText(text), "kayitli kredi karti yok") || strings.Contains(billingText(text), "odeme turu: yok") || strings.Contains(billingText(text), "odeme yontemi: yok") {
 		info.PaymentType = "None"
-	} else if strings.Contains(lower, "payment type:") {
+	} else if strings.Contains(lower, "payment type:") || strings.Contains(billingText(text), "odeme turu:") || strings.Contains(billingText(text), "odeme yontemi:") {
 		info.PaymentType = "OnFile"
 	}
 	if m := usZipInlinePattern.FindStringSubmatch(text); len(m) == 2 {
 		info.PostalCode = m[1]
 	}
 	hasPhone := usPhoneInSummary.MatchString(text)
-	if info.CountryRegion == "United States" && info.PaymentType != "" && info.PostalCode != "" && hasPhone {
+	if country == "TR" {
+		hasPhone = trPhoneInSummary.MatchString(text)
+	}
+	if StoreRegionCode(info.CountryRegion) == country && info.PaymentType != "" && info.PostalCode != "" && hasPhone {
 		info.Ready = true
 		info.State = "completed"
 	}
@@ -287,10 +305,24 @@ func parseUSAccountSummaryStatus(data []byte, expectedEmail string) (*StoreOnboa
 // type (None) and US billing address via MZFinance editAddress, then verifies
 // persistence through an authoritative accountSummary readback.
 func (s *StoreCommerceSession) OnboardUSStore(ctx context.Context, addr USStoreBillingAddress) (*StoreOnboardingInfo, error) {
+	return s.OnboardStore(ctx, "US", addr)
+}
+
+func (s *StoreCommerceSession) OnboardTRStore(ctx context.Context, addr TRStoreBillingAddress) (*StoreOnboardingInfo, error) {
+	return s.OnboardStore(ctx, "TR", addr)
+}
+
+func (s *StoreCommerceSession) OnboardStore(ctx context.Context, country string, addr USStoreBillingAddress) (*StoreOnboardingInfo, error) {
+	if storeCountryName(country) == "" {
+		return nil, onboardingFailure("country-input")
+	}
 	if s == nil || s.identity == nil || s.client == nil || !s.MatchesAccount(s.identity.DSID) || s.identity.GUID == "" {
 		return nil, onboardingFailure("session")
 	}
 	normalizedAddr, stateName, err := validateUSBillingAddress(addr)
+	if country == "TR" {
+		normalizedAddr, stateName, err = validateTRBillingAddress(addr)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -306,7 +338,7 @@ func (s *StoreCommerceSession) OnboardUSStore(ctx context.Context, addr USStoreB
 	if err != nil {
 		return nil, err
 	}
-	actionPath, formValues, err := parseUSBillingForm(editHTML, normalizedAddr, stateName)
+	actionPath, formValues, err := parseStoreBillingForm(editHTML, normalizedAddr, stateName, country)
 	if err != nil {
 		return nil, err
 	}
@@ -318,7 +350,7 @@ func (s *StoreCommerceSession) OnboardUSStore(ctx context.Context, addr USStoreB
 	if err != nil {
 		return nil, err
 	}
-	if !isUSBillingSubmitSuccess(postHTML) {
+	if !isStoreBillingSubmitSuccess(postHTML, country) {
 		return nil, onboardingFailure("submit-rejected")
 	}
 	activeHost := postFinalURL.Hostname()
@@ -330,13 +362,13 @@ func (s *StoreCommerceSession) OnboardUSStore(ctx context.Context, addr USStoreB
 	if err != nil {
 		return nil, err
 	}
-	if err := verifyUSAccountSummary(summaryHTML, s.frameworkEmail, normalizedAddr, stateName); err != nil {
+	if err := verifyStoreAccountSummary(summaryHTML, s.frameworkEmail, normalizedAddr, stateName, country); err != nil {
 		return nil, err
 	}
 	return &StoreOnboardingInfo{
 		Ready:         true,
 		State:         "completed",
-		CountryRegion: "United States",
+		CountryRegion: storeCountryName(country),
 		PaymentType:   "None",
 		BillingState:  normalizedAddr.State,
 		PostalCode:    normalizedAddr.PostalCode[:5],
@@ -344,6 +376,33 @@ func (s *StoreCommerceSession) OnboardUSStore(ctx context.Context, addr USStoreB
 }
 
 func parseUSBillingForm(data []byte, addr USStoreBillingAddress, stateName string) (string, url.Values, error) {
+	return parseStoreBillingForm(data, addr, stateName, "US")
+}
+
+func billingControlID(attrs map[string]string) string {
+	id := attrs["id"]
+	if id == "" {
+		parts := strings.Split(attrs["name"], ".")
+		id = parts[len(parts)-1]
+	}
+	switch strings.ToLower(id) {
+	case "state", "province", "stateprovince":
+		return "state"
+	case "phone", "telephone", "phonenumber", "phone1number":
+		return "phone1Number"
+	case "phonearea", "phoneareacode", "phone1areacode":
+		return "phone1AreaCode"
+	case "phonecountrycode", "phone1countrycode":
+		return "phoneCountryCode"
+	case "country", "countrycode":
+		return "country"
+	case "postalcode", "zipcode":
+		return "postalcode"
+	}
+	return id
+}
+
+func parseStoreBillingForm(data []byte, addr USStoreBillingAddress, stateName, country string) (string, url.Values, error) {
 	doc, err := html.Parse(bytes.NewReader(data))
 	if err != nil {
 		return "", nil, onboardingFailure("page")
@@ -371,6 +430,26 @@ func parseUSBillingForm(data []byte, addr USStoreBillingAddress, stateName strin
 		return "", nil, onboardingFailure("form")
 	}
 	form := forms[0]
+	if actual := StoreRegionCode(summaryCountry(onboardingNodeText(doc))); actual != "" && actual != country {
+		return "", nil, onboardingFailure("country-mismatch")
+	}
+	// Turkish pages can use one ten-digit national telephone field instead
+	// of the US-style three/seven split. Inspect the supplied controls first.
+	hasSplitPhone := false
+	var inspectPhone func(*html.Node)
+	inspectPhone = func(n *html.Node) {
+		attrs := map[string]string{}
+		for _, a := range n.Attr {
+			attrs[strings.ToLower(a.Key)] = a.Val
+		}
+		if billingControlID(attrs) == "phone1AreaCode" {
+			hasSplitPhone = true
+		}
+		for c := n.FirstChild; c != nil; c = c.NextSibling {
+			inspectPhone(c)
+		}
+	}
+	inspectPhone(form)
 	var action, method string
 	for _, a := range form.Attr {
 		switch strings.ToLower(a.Key) {
@@ -388,6 +467,7 @@ func parseUSBillingForm(data []byte, addr USStoreBillingAddress, stateName strin
 	seenRequired := map[string]bool{}
 	hasNonePayment := false
 	hasSubmit := false
+	var formErr error
 
 	var walk func(*html.Node)
 	walk = func(n *html.Node) {
@@ -399,7 +479,7 @@ func parseUSBillingForm(data []byte, addr USStoreBillingAddress, stateName strin
 			switch n.Data {
 			case "input":
 				name := strings.TrimSpace(attrs["name"])
-				id := strings.TrimSpace(attrs["id"])
+				id := billingControlID(attrs)
 				typ := strings.ToLower(strings.TrimSpace(attrs["type"]))
 				val := attrs["value"]
 				if id == "cc_none" || (name == "card-type-id" && val == "0") {
@@ -410,13 +490,20 @@ func parseUSBillingForm(data []byte, addr USStoreBillingAddress, stateName strin
 				}
 				switch typ {
 				case "submit", "button":
-					if !hasSubmit && (strings.EqualFold(val, "Done") || strings.EqualFold(val, "Continue")) {
+					if !hasSubmit && (strings.EqualFold(val, "Done") || strings.EqualFold(val, "Continue") || (country == "TR" && (billingText(val) == "bitti" || billingText(val) == "devam" || billingText(val) == "kaydet" || billingText(val) == "tamam"))) {
 						vals.Set(name, val)
 						hasSubmit = true
 					}
 				case "checkbox", "radio":
-					if _, ok := attrs["checked"]; ok {
+					if id == "cc_none" || (name == "card-type-id" && val == "0") {
 						vals.Set(name, val)
+					} else if _, ok := attrs["checked"]; ok && name != "card-type-id" {
+						vals.Set(name, val)
+					}
+					if typ == "checkbox" && strings.Contains(strings.ToLower(name+" "+id), "terms") {
+						if _, checked := attrs["checked"]; !checked {
+							formErr = onboardingFailure("terms-required")
+						}
 					}
 				default:
 					switch id {
@@ -451,6 +538,21 @@ func parseUSBillingForm(data []byte, addr USStoreBillingAddress, stateName strin
 					case "phone1Number":
 						seenRequired["phone1Number"] = true
 						val = addr.PhoneNumber
+						if country == "TR" && !hasSplitPhone {
+							val = addr.PhoneAreaCode + addr.PhoneNumber
+						}
+					case "phoneCountryCode":
+						val = "1"
+						if country == "TR" {
+							val = "90"
+						}
+					case "state":
+						seenRequired["state"] = true
+						val = addr.State
+					case "country":
+						if actual := StoreRegionCode(val); actual != "" && actual != country {
+							formErr = onboardingFailure("country-mismatch")
+						}
 					case "card_type_id":
 						val = "0"
 						hasNonePayment = true
@@ -462,12 +564,13 @@ func parseUSBillingForm(data []byte, addr USStoreBillingAddress, stateName strin
 				}
 			case "select":
 				name := strings.TrimSpace(attrs["name"])
-				id := strings.TrimSpace(attrs["id"])
+				id := billingControlID(attrs)
 				if name == "" {
 					break
 				}
 				selectedVal := ""
 				matchedStateVal := ""
+				matchedCountryVal := ""
 				for c := n.FirstChild; c != nil; c = c.NextSibling {
 					if c.Type == html.ElementNode && c.Data == "option" {
 						oattrs := map[string]string{}
@@ -477,9 +580,24 @@ func parseUSBillingForm(data []byte, addr USStoreBillingAddress, stateName strin
 						label := strings.TrimSpace(onboardingNodeText(c))
 						if _, ok := oattrs["selected"]; ok {
 							selectedVal = oattrs["value"]
+							if id == "country" {
+								actual := StoreRegionCode(label)
+								if actual == "" {
+									actual = StoreRegionCode(selectedVal)
+								}
+								if actual != "" && actual != country {
+									formErr = onboardingFailure("country-mismatch")
+								}
+							}
 						}
-						if id == "state" && (strings.EqualFold(label, stateName) || strings.EqualFold(label, addr.State) || strings.EqualFold(oattrs["value"], addr.State)) {
+						if id == "state" && (billingText(label) == billingText(stateName) || billingText(label) == billingText(addr.State) || strings.EqualFold(oattrs["value"], addr.State)) {
 							matchedStateVal = oattrs["value"]
+						}
+						if id == "country" && (StoreRegionCode(label) == country || StoreRegionCode(oattrs["value"]) == country) {
+							matchedCountryVal = oattrs["value"]
+						}
+						if id == "phoneCountryCode" && strings.TrimPrefix(oattrs["value"], "+") == map[string]string{"US": "1", "TR": "90"}[country] {
+							matchedCountryVal = oattrs["value"]
 						}
 					}
 				}
@@ -487,6 +605,17 @@ func parseUSBillingForm(data []byte, addr USStoreBillingAddress, stateName strin
 					if matchedStateVal != "" && matchedStateVal != "WONoSelectionString" {
 						seenRequired["state"] = true
 						vals.Set(name, matchedStateVal)
+					}
+					if !seenRequired["state"] {
+						formErr = onboardingFailure("form-state")
+					}
+				} else if id == "country" || id == "phoneCountryCode" {
+					if matchedCountryVal == "" {
+						if formErr == nil {
+							formErr = onboardingFailure("form-country")
+						}
+					} else {
+						vals.Set(name, matchedCountryVal)
 					}
 				} else if selectedVal != "" {
 					vals.Set(name, selectedVal)
@@ -498,8 +627,14 @@ func parseUSBillingForm(data []byte, addr USStoreBillingAddress, stateName strin
 		}
 	}
 	walk(form)
+	if formErr != nil {
+		return "", nil, formErr
+	}
 
 	for _, reqField := range []string{"firstName", "lastName", "street1", "city", "state", "postalcode", "phone1AreaCode", "phone1Number"} {
+		if country == "TR" && (reqField == "state" || (reqField == "phone1AreaCode" && !hasSplitPhone)) {
+			continue
+		}
 		if !seenRequired[reqField] {
 			return "", nil, onboardingFailure("form-controls")
 		}
@@ -511,15 +646,24 @@ func parseUSBillingForm(data []byte, addr USStoreBillingAddress, stateName strin
 }
 
 func isUSBillingSubmitSuccess(data []byte) bool {
+	return isStoreBillingSubmitSuccess(data, "US")
+}
+
+func isStoreBillingSubmitSuccess(data []byte, country string) bool {
 	s := string(data)
 	if strings.Contains(s, `id="MXPerformGoBack"`) || strings.Contains(s, `<string>GoBack</string>`) {
 		return true
 	}
 	// Some desktop flows render Account Settings directly on success.
-	return strings.Contains(s, "Account Settings") && strings.Contains(s, "No credit card on file.") && !strings.Contains(s, `id="street1"`)
+	info, err := parseStoreAccountSummaryStatus(data, "", country)
+	return err == nil && info.Ready && info.PaymentType == "None" && !strings.Contains(s, `id="street1"`)
 }
 
 func verifyUSAccountSummary(data []byte, expectedEmail string, addr USStoreBillingAddress, stateName string) error {
+	return verifyStoreAccountSummary(data, expectedEmail, addr, stateName, "US")
+}
+
+func verifyStoreAccountSummary(data []byte, expectedEmail string, addr USStoreBillingAddress, stateName, country string) error {
 	doc, err := html.Parse(bytes.NewReader(data))
 	if err != nil {
 		return onboardingFailure("summary-page")
@@ -541,17 +685,24 @@ func verifyUSAccountSummary(data []byte, expectedEmail string, addr USStoreBilli
 		}
 	}
 	lower := strings.ToLower(text)
-	if summaryCountry(text) != "United States" {
+	if StoreRegionCode(summaryCountry(text)) != country {
 		return onboardingFailure("summary-country")
 	}
-	if !strings.Contains(lower, "no credit card on file") && !strings.Contains(lower, "payment type: none") {
+	info, summaryErr := parseStoreAccountSummaryStatus(data, expectedEmail, country)
+	if summaryErr != nil {
+		return summaryErr
+	}
+	if info.PaymentType != "None" {
 		return onboardingFailure("summary-payment")
+	}
+	if !info.Ready {
+		return onboardingFailure("summary-incomplete")
 	}
 	zip5 := addr.PostalCode[:5]
 	if !strings.Contains(lower, strings.ToLower(addr.Street1)) ||
 		!strings.Contains(lower, strings.ToLower(addr.City)) ||
 		!strings.Contains(lower, strings.ToLower(zip5)) ||
-		(!strings.Contains(text, addr.State) && !strings.Contains(lower, strings.ToLower(stateName))) {
+		(!strings.Contains(billingText(text), billingText(addr.State)) && !strings.Contains(billingText(text), billingText(stateName))) {
 		return onboardingFailure("summary-address")
 	}
 	return nil

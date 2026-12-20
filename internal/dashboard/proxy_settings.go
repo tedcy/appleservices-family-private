@@ -190,7 +190,7 @@ func hasOnboardingProxy(dir, appleID string) bool {
 
 // effectiveProxyForDir returns the global proxy URL ONLY if the global proxy
 // feature is enabled AND this specific account directory is still in its
-// new-account onboarding phase (before US iTunes Store onboarding completes).
+// new-account onboarding phase (before the selected iTunes Store onboarding completes).
 // Existing accounts always return "" so they stay on local Clash / direct.
 func (s *Server) effectiveProxyForDir(dir, appleID string) string {
 	proxyURL := s.effectiveGlobalProxy()

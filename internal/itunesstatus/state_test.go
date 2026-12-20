@@ -17,7 +17,7 @@ func TestLegacyIntentIsIgnoredAndBindingPreserved(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Load failed: %v", err)
 	}
-	if state.Onboarded || state.Phase != "pending" {
+	if state.Onboarded || state.Phase != "pending" || state.TargetCountry != "US" {
 		t.Fatalf("unexpected initial state: %+v", state)
 	}
 	if _, err := Load(dir, "other@example.test"); err == nil {
@@ -37,5 +37,24 @@ func TestLegacyIntentIsIgnoredAndBindingPreserved(t *testing.T) {
 	reloaded, err := Load(dir, "owner@example.test")
 	if err != nil || !reloaded.Onboarded || reloaded.Phase != "ready" || reloaded.CountryRegion != "United States" {
 		t.Fatalf("reloaded state corrupted: %+v %v", reloaded, err)
+	}
+}
+
+func TestTargetCountryRoundTrip(t *testing.T) {
+	dir := t.TempDir()
+	s := &State{AppleID: "owner@example.test", TargetCountry: "TR", CountryRegion: "Turkey", Onboarded: true, Phase: "ready"}
+	if err := s.Save(dir); err != nil {
+		t.Fatal(err)
+	}
+	got, err := Load(dir, s.AppleID)
+	if err != nil || got.TargetCountry != "TR" || !got.Onboarded {
+		t.Fatalf("lost TR cache: %+v %v", got, err)
+	}
+	s.TargetCountry = "DE"
+	if err := s.Save(dir); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Load(dir, s.AppleID); err == nil {
+		t.Fatal("unsupported target accepted")
 	}
 }
