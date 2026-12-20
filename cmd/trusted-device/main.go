@@ -836,7 +836,6 @@ func run() (runErr error) {
 		}
 		return loadSyncHME(actionCtx)
 	}
-	autoHMEForward := make(chan struct{}, 1)
 	autoAppPassword := make(chan struct{}, 1)
 	performAction := func(actionCtx context.Context, action, visibleRequestID, commandCode, commandLabel, commandNote string, answers []icloud.SecurityQuestionAnswer, birthday string) control.Result {
 		if action == "proxy-reload" {
@@ -919,11 +918,6 @@ func run() (runErr error) {
 			if err != nil {
 				writeRuntimeDiagnostic(os.Stderr, time.Now(), "Server sync web session failed: "+syncHMESessionSafeDetail(err))
 				return control.Result{Message: syncHMESessionFailureMessage(err), Stage: "hme-server-sync"}
-			}
-			if target := ownICloudForwardTarget(info); target != "" && len(info.Aliases) > 0 && !hmeForwardMatches(info, target) {
-				if updated, fwdErr := ensureHMEICloudForward(queryCtx, *dir, appleID, hmeClient, info); fwdErr == nil && updated != nil {
-					info = updated
-				}
 			}
 			mailbox, err := serverSyncMailbox(info)
 			if err != nil {
@@ -1084,34 +1078,10 @@ func run() (runErr error) {
 			if len(label) > 128 || len(note) > 1024 || len(alias) > 320 {
 				return control.Result{Message: "标签、备忘录或邮箱地址过长", Stage: "hme-validation"}
 			}
+			if result, handled := hmeAliasAction(queryCtx, actionCtx, hmeClient, info, action, alias, label, note, &pendingHMECandidate); handled {
+				return result
+			}
 			switch action {
-			case "hme-list", "hme-auto-forward":
-				return automaticHMEForwardResult(queryCtx, *dir, appleID, hmeClient, info, "已读取隐藏邮件地址", "hme-list")
-			case "hme-generate":
-				candidate, generateErr := hmeClient.Generate(queryCtx, "zh-cn")
-				if generateErr != nil {
-					return control.Result{Message: "Apple 未返回可用的候选地址", Stage: "hme-generate"}
-				}
-				pendingHMECandidate = candidate
-				return control.Result{OK: true, Message: "Apple 已生成候选地址；确认后才会正式创建", Stage: "hme-candidate", HideMyEmail: info, HMECandidate: candidate}
-			case "hme-reserve":
-				if pendingHMECandidate == "" || !strings.EqualFold(alias, pendingHMECandidate) || label == "" {
-					return control.Result{Message: "候选地址或标签绑定无效，请重新生成", Stage: "hme-binding"}
-				}
-				if reserveErr := hmeClient.Reserve(queryCtx, pendingHMECandidate, label, note); reserveErr != nil {
-					// Apple's reserve endpoint can apply the alias and still return a
-					// failed/late response. Reconcile against a fresh authoritative
-					// list before reporting uncertainty; never submit reserve twice.
-					readbackCtx, stopReadback := context.WithTimeout(actionCtx, 25*time.Second)
-					readback, readbackErr := hmeClient.List(readbackCtx)
-					stopReadback()
-					if readbackErr == nil && reservedAliasPresent(readback, pendingHMECandidate, label, note) {
-						pendingHMECandidate = ""
-						return automaticHMEForwardResult(queryCtx, *dir, appleID, hmeClient, readback, "隐藏邮件地址已创建并通过实时列表回读", "hme-reserve-reconciled")
-					}
-					return control.Result{Message: "候选地址未确认创建；请刷新列表后核对，不要重复提交", Stage: "hme-reserve"}
-				}
-				pendingHMECandidate = ""
 			case "hme-forward":
 				if alias == "" {
 					return control.Result{Message: "请选择 Apple 返回的转发邮箱", Stage: "hme-forward-validation"}
@@ -1122,9 +1092,6 @@ func run() (runErr error) {
 				readback, readbackErr := hmeClient.List(queryCtx)
 				if readbackErr != nil || readback == nil || !strings.EqualFold(strings.TrimSpace(readback.SelectedForward), alias) {
 					return control.Result{Message: "Apple 已接收更新，但默认转发邮箱尚未通过回读确认；请勿重复提交", Stage: "hme-forward-readback"}
-				}
-				if err := writeJSONFile(filepath.Join(*dir, "hme-forward.json"), hmeForwardState{AppleID: appleID, Target: alias, Done: true}); err != nil {
-					return control.Result{OK: true, Message: "转发已更新，但手动设置未能保存到本机，请重新核对", Stage: "hme-forward-pending", HideMyEmail: readback}
 				}
 				return control.Result{OK: true, Message: "默认转发邮箱已更新，并通过 Apple 实时列表回读", Stage: "hme-forward-completed", HideMyEmail: readback}
 			case "hme-reachable-start":
@@ -1201,37 +1168,9 @@ func run() (runErr error) {
 				}
 				pendingReachableEmail = ""
 				return control.Result{OK: true, Message: "联系邮箱已添加并验证，所有隐私邮箱已切换到新目标并通过实时回读", Stage: "hme-reachable-completed", HideMyEmail: readback}
-			case "hme-update":
-				if alias == "" || label == "" {
-					return control.Result{Message: "邮箱和标签不能为空", Stage: "hme-validation"}
-				}
-				if updateErr := hmeClient.Update(queryCtx, alias, label, note); updateErr != nil {
-					return control.Result{Message: "标签或备忘录更新未完成", Stage: "hme-update"}
-				}
-			case "hme-deactivate":
-				if setErr := hmeClient.SetActive(queryCtx, alias, false); setErr != nil {
-					return control.Result{Message: "邮箱停用未完成", Stage: "hme-deactivate"}
-				}
-			case "hme-reactivate":
-				if setErr := hmeClient.SetActive(queryCtx, alias, true); setErr != nil {
-					return control.Result{Message: "邮箱恢复未完成", Stage: "hme-reactivate"}
-				}
-			case "hme-delete":
-				if deleteErr := hmeClient.Delete(queryCtx, alias); deleteErr != nil {
-					return control.Result{Message: "永久删除未完成；必须先停用并刷新状态", Stage: "hme-delete"}
-				}
 			default:
 				return control.Result{Message: "不支持的隐藏邮件地址操作", Stage: "hme-action"}
 			}
-			info, err = hmeClient.List(queryCtx)
-			if err != nil {
-				return control.Result{Message: "操作已提交，但列表回读未完成；请勿重复操作", Stage: "hme-readback"}
-			}
-			messages := map[string]string{"hme-reserve": "隐藏邮件地址已创建并通过列表回读", "hme-update": "标签和备忘录已更新", "hme-deactivate": "隐藏邮件地址已停用", "hme-reactivate": "隐藏邮件地址已恢复", "hme-delete": "隐藏邮件地址已永久删除"}
-			if action == "hme-reserve" {
-				return automaticHMEForwardResult(queryCtx, *dir, appleID, hmeClient, info, messages[action], action+"-completed")
-			}
-			return control.Result{OK: true, Message: messages[action], Stage: action + "-completed", HideMyEmail: info}
 		}
 		if action == "storage-preview" {
 			previewer, ok := active.(interface {
@@ -1409,7 +1348,6 @@ func run() (runErr error) {
 			target := appleservices.PurchaseTarget{Bytes: 50 * 1024 * 1024 * 1024, PriceMinor: 99, Currency: "USD", Period: "month"}
 			purchase, err := buyer.SubmitSkillStoragePurchase(queryCtx, target, "290571")
 			result := skillStoragePurchaseResult(purchase, err)
-			queueHMEForwardAfterPurchase(result, autoHMEForward)
 			return result
 		}
 		if action == "family-info" || action == "family-add-self" || action == "family-join-storage" {
@@ -1878,10 +1816,6 @@ func run() (runErr error) {
 		select {
 		case <-autoAppPassword:
 			performAction(ctx, "app-password-auto", "", "", "", "", nil, "")
-		case <-autoHMEForward:
-			// Run after replying to the verified purchase, so web authentication
-			// cannot turn a completed subscription into an HTTP timeout.
-			performAction(ctx, "hme-auto-forward", "", "", "", "", nil, "")
 		case <-autoMail:
 			autoMail = nil // once per successful connection; no polling/retry loop
 			if task, err := mailsetup.Load(*dir, appleID); err == nil && task.Phase != "ready" {
@@ -1974,7 +1908,7 @@ func run() (runErr error) {
 				continue
 			}
 			result := performAction(command.Context, command.Action.Action, command.RequestID, command.Code, command.Label, command.Note, command.SecurityAnswers, command.SecurityBirthday)
-			queueHMEForwardAfterPurchase(result, autoAppPassword)
+			queueAppPasswordAfterPurchase(result, autoAppPassword)
 			command.Reply <- result
 		case <-renewalRecovery.channel():
 			result := renewSessionFor(checkSessionOnly)

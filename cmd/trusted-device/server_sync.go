@@ -55,7 +55,7 @@ func serverSyncMailbox(info *icloud.HideMyEmailInfo) (string, error) {
 	for _, alias := range info.Aliases {
 		if alias.Active {
 			if !hmeForwardMatches(info, mailbox) {
-				return "", errors.New("请先将隐私邮箱转发到本账号的 iCloud 邮箱")
+				return "", errors.New("服务器 IMAP 同步需要转发到本账号的 iCloud 邮箱；请在转发设置中手动选择并保存，当前转发目标未修改")
 			}
 			break
 		}

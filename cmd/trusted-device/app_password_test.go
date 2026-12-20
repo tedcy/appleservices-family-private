@@ -10,9 +10,31 @@ import (
 
 	"github.com/Laky-64/appleservices/icloud"
 	"github.com/Laky-64/appleservices/internal/apppassword"
+	"github.com/Laky-64/appleservices/internal/control"
 )
 
 const testAppSecret = "abcd-efgh-ijkl-mnop"
+
+func TestAppPasswordStartsOnlyAfterVerifiedPurchase(t *testing.T) {
+	queue := make(chan struct{}, 1)
+	for _, result := range []control.Result{
+		{OK: true, Stage: "purchase-prepared"},
+		{OK: true, Stage: "purchase-completed", Purchase: &icloud.PurchaseResult{State: "completed"}},
+		{OK: false, Stage: "purchase-completed", Purchase: &icloud.PurchaseResult{State: "completed", QuotaVerified: true}},
+		{OK: true, Stage: "purchase-verification", Purchase: &icloud.PurchaseResult{State: "verification-pending"}},
+	} {
+		queueAppPasswordAfterPurchase(result, queue)
+		if len(queue) != 0 {
+			t.Fatal("app password queued before confirmed subscription")
+		}
+	}
+	verified := control.Result{OK: true, Stage: "purchase-completed", Purchase: &icloud.PurchaseResult{State: "completed", QuotaVerified: true}}
+	queueAppPasswordAfterPurchase(verified, queue)
+	queueAppPasswordAfterPurchase(verified, queue)
+	if len(queue) != 1 {
+		t.Fatal("verified purchase did not queue the app password once")
+	}
+}
 
 type fakeAppVault struct {
 	record                     *appPasswordRecord

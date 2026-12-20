@@ -70,6 +70,17 @@ func TestHideMyEmailLifecycleBindsCurrentAlias(t *testing.T) {
 	if err := client.Reserve(ctx, candidate, "label", "note"); err != nil {
 		t.Fatal(err)
 	}
+	unchanged, err := client.List(ctx)
+	if err != nil || unchanged.SelectedForward != "primary@example.test" || unchanged.Aliases[0].ForwardToEmail != "primary@example.test" {
+		t.Fatal("reading or reserving an alias changed its forwarding target")
+	}
+	mu.Lock()
+	for _, path := range paths {
+		if path == "/v1/hme/updateForwardTo" {
+			t.Error("forwarding endpoint called before an explicit update")
+		}
+	}
+	mu.Unlock()
 	if err := client.UpdateForwardTo(ctx, "unverified@example.test"); err == nil {
 		t.Fatal("unverified forwarding target was accepted")
 	}

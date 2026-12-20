@@ -15,6 +15,16 @@ import (
 
 const appPasswordLabel = "icloud-hme"
 
+func queueAppPasswordAfterPurchase(result control.Result, queue chan<- struct{}) {
+	if !result.OK || result.Stage != "purchase-completed" || result.Purchase == nil || result.Purchase.State != "completed" || !result.Purchase.QuotaVerified {
+		return
+	}
+	select {
+	case queue <- struct{}{}:
+	default:
+	}
+}
+
 func automaticAppPasswordEligible(ctx context.Context, dir string, source any, startupQuota *icloud.StorageInfo) (bool, error) {
 	if requireHMEFamilyMember(dir, time.Now().UTC()) == nil {
 		return true, nil
