@@ -1620,6 +1620,9 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		switch {
+		case r.Method == "POST" && r.URL.Path == "/api/hme/code":
+			s.serveHMECode(w,r)
+			return
 		case r.Method == "GET" && r.URL.Path == "/api/view":
 			ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
 			defer cancel()
