@@ -52,13 +52,17 @@ func TestGlobalProxySettingsLifecycle(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &pub); err != nil {
 		t.Fatalf("decode GET /api/proxy: %v", err)
 	}
-	if pub.Enabled || pub.Configured || pub.DefaultCountry != "US" {
+	if pub.Enabled || pub.Configured || pub.DefaultCountry != "US" || pub.TraceNewAccounts {
 		t.Fatalf("expected initial unconfigured/disabled, got %+v", pub)
 	}
 	if srv.effectiveGlobalProxy() != "" {
 		t.Fatalf("expected empty effectiveGlobalProxy initially")
 	}
 	// Country can be saved before any proxy exists, and invalid input is rejected.
+	rec = doReq("POST", "/api/proxy", map[string]any{"trace_new_accounts": true})
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"trace_new_accounts":true`) {
+		t.Fatal("capture-only setting could not be saved without a proxy")
+	}
 	rec = doReq("POST", "/api/proxy", map[string]any{"default_country": "TR"})
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"default_country":"TR"`) {
 		t.Fatalf("country-only save failed: %d %s", rec.Code, rec.Body.String())
@@ -151,7 +155,7 @@ func TestGlobalProxySettingsLifecycle(t *testing.T) {
 		t.Fatalf("expected empty effectiveGlobalProxy after clear")
 	}
 	cfg, err := srv.loadGlobalProxyLocked()
-	if err != nil || cfg.Enabled || cfg.RawURL != "" || cfg.DefaultCountry != "TR" {
+	if err != nil || cfg.Enabled || cfg.RawURL != "" || cfg.DefaultCountry != "TR" || !cfg.TraceNewAccounts {
 		t.Fatalf("clear lost the country or retained proxy credentials: %+v %v", cfg, err)
 	}
 	rec = doReq("GET", "/api/proxy", nil)
@@ -181,7 +185,7 @@ func TestLegacyProxySettingsDefaultToUS(t *testing.T) {
 
 func TestNewAccountCountrySurvivesDefaultChangesAndRestart(t *testing.T) {
 	root := t.TempDir()
-	config := Config{Dir: root, Worker: filepath.Join(root, "missing-worker.exe"), Port: 0}
+	config := Config{Dir: root, Worker: filepath.Join(root, "missing-worker.exe"), MacPushSetup: filepath.Join(root, "tools", "macpush.py"), Port: 0}
 	srv, err := New(config)
 	if err != nil {
 		t.Fatal(err)
@@ -201,13 +205,20 @@ func TestNewAccountCountrySurvivesDefaultChangesAndRestart(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := srv.saveGlobalProxyLocked(globalProxyConfig{DefaultCountry: "TR"}); err != nil {
+	if err := srv.saveGlobalProxyLocked(globalProxyConfig{DefaultCountry: "TR", TraceNewAccounts: true}); err != nil {
 		t.Fatal(err)
 	}
 	_, newID := srv.addAccount(context.Background(), credentials{AppleID: "new@example.test", Password: "synthetic"})
 	newAccount := srv.lookup(newID)
 	if newAccount == nil {
 		t.Fatal("could not add account with country-only config")
+	}
+	marker := filepath.Join(newAccount.Dir, "onboarding-http-trace.json")
+	if _, err := os.Stat(marker); err != nil {
+		t.Fatal("new account did not get a capture marker")
+	}
+	if _, err := os.Stat(filepath.Join(old.Dir, "onboarding-http-trace.json")); !os.IsNotExist(err) {
+		t.Fatal("existing account was enrolled in capture")
 	}
 	if err := srv.saveGlobalProxyLocked(globalProxyConfig{DefaultCountry: "US"}); err != nil {
 		t.Fatal(err)
@@ -224,6 +235,15 @@ func TestNewAccountCountrySurvivesDefaultChangesAndRestart(t *testing.T) {
 	restored := reopened.lookup(newID)
 	if restored == nil {
 		t.Fatal("new account did not survive restart")
+	}
+	if _, err := os.Stat(marker); err != nil {
+		t.Fatal("capture marker did not survive settings changes and restart")
+	}
+	_, laterID := reopened.addAccount(context.Background(), credentials{AppleID: "later@example.test", Password: "synthetic"})
+	if later := reopened.lookup(laterID); later == nil {
+		t.Fatal("later account missing")
+	} else if _, err := os.Stat(filepath.Join(later.Dir, "onboarding-http-trace.json")); !os.IsNotExist(err) {
+		t.Fatal("disabled capture was enabled for a later account")
 	}
 	state, err := itunesstatus.Load(restored.Dir, restored.AppleID)
 	if err != nil || state.TargetCountry != "TR" || state.Phase != "pending" || state.Onboarded {

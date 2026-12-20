@@ -1,6 +1,10 @@
 package gsa
 
-import "net/http"
+import (
+	"net/http"
+
+	"github.com/Laky-64/appleservices/internal/httpcapture"
+)
 
 // The GSA service can reject the second request on a reused connection with 429.
 // Keep cookies, proxy configuration, and certificate verification; retire only
@@ -23,9 +27,9 @@ func newAuthenticationTransport() *authenticationTransport {
 
 func (t *authenticationTransport) RoundTrip(request *http.Request) (*http.Response, error) {
 	if request.URL.Hostname() != "gsa.apple.com" {
-		return t.shared.RoundTrip(request)
+		return httpcapture.Wrap(t.shared, "login").RoundTrip(request)
 	}
 	copy := request.Clone(request.Context())
 	copy.Close = true
-	return t.gsa.RoundTrip(copy)
+	return httpcapture.Wrap(t.gsa, "login").RoundTrip(copy)
 }

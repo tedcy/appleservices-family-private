@@ -3,9 +3,12 @@ module github.com/Laky-64/appleservices/tools/storeauth
 go 1.26.5
 
 require (
+	github.com/Laky-64/appleservices v0.0.0
 	github.com/majd/ipatool/v2 v2.8.1-0.20261109170727-e0e2908dc866
-	golang.org/x/net v0.58.0
+	golang.org/x/net v0.59.0
 )
+
+replace github.com/Laky-64/appleservices => ../..
 
 require (
 	github.com/1Password/connect-sdk-go v1.5.4-0.20250417152128-c154b387248b // indirect

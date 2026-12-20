@@ -79,7 +79,7 @@ async function api(path, body) {
   if (!body) return {...saved};
   calls.push(body);
   if (body.clear) saved = {...saved, enabled:false, configured:false};
-  else saved = {...saved, enabled:body.enabled, default_country:body.default_country};
+  else saved = {...saved, enabled:body.enabled, default_country:body.default_country, trace_new_accounts:body.trace_new_accounts};
   return {ok:true, proxy:{...saved}};
 }
 function notice() {} function activity() {}
@@ -88,10 +88,12 @@ function notice() {} function activity() {}
   await handlers.get('proxyToggleButton:click')();
   assert.equal($('proxyDefaultCountry').value, 'US');
   $('proxyDefaultCountry').value = 'TR';
+  $('proxyTraceNewAccounts').checked = true;
   await handlers.get('proxyForm:submit')({preventDefault(){}});
-  assert.deepEqual(calls, [{enabled:false, proxy:'', default_country:'TR'}]);
+  assert.deepEqual(calls, [{enabled:false, proxy:'', default_country:'TR', trace_new_accounts:true}]);
   await handlers.get('proxyToggleButton:click')();
   assert.equal($('proxyDefaultCountry').value, 'TR');
+  assert.equal($('proxyTraceNewAccounts').checked, true);
   assert.equal($('proxyEnabled').checked, false);
   saved.configured = true;
   renderGlobalProxy({...saved});
@@ -100,6 +102,8 @@ function notice() {} function activity() {}
   assert.equal($('proxyEnabled').checked, false);
   assert.equal($('proxyClearButton').disabled, true);
   assert.equal($('proxyDefaultCountry').disabled, false);
+  assert.equal($('proxyTraceNewAccounts').disabled, false);
+  assert.equal($('proxyTraceNewAccounts').checked, true);
   $('proxyEnabled').checked = true;
   await handlers.get('proxyForm:submit')({preventDefault(){}});
   assert.equal(calls.length, 2); // an empty proxy still cannot be enabled

@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/Laky-64/appleservices/gsa"
+	"github.com/Laky-64/appleservices/internal/httpcapture"
 	"howett.net/plist"
 )
 
@@ -48,7 +49,7 @@ func run() error {
 	}
 	transport := gsa.AppleRootTransport().(*http.Transport)
 	defer transport.CloseIdleConnections()
-	client := http.Client{Transport: transport, Timeout: 30 * time.Second}
+	client := http.Client{Transport: httpcapture.Wrap(transport, "nac"), Timeout: 30 * time.Second}
 	req, err := http.NewRequest(method, endpoint, bytes.NewReader(body))
 	if err != nil {
 		return errors.New("cannot build NAC request")

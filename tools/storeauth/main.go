@@ -15,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Laky-64/appleservices/internal/httpcapture"
 	"github.com/majd/ipatool/v2/pkg/appstore"
 	storehttp "github.com/majd/ipatool/v2/pkg/http"
 	"github.com/majd/ipatool/v2/pkg/util/operatingsystem"
@@ -59,6 +60,7 @@ type loginFactory func(*memoryKeys, *trackingJar, fixedMachine) loginClient
 func newLoginClient(keys *memoryKeys, jar *trackingJar, machine fixedMachine) loginClient {
 	return appstore.NewAppStore(appstore.Args{
 		Keychain: keys, CookieJar: jar, Machine: machine,
+		WrapTransport:   func(base http.RoundTripper) http.RoundTripper { return httpcapture.Wrap(base, "storeauth") },
 		OperatingSystem: operatingsystem.New(),
 	})
 }

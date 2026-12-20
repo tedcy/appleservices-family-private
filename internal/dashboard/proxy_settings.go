@@ -26,22 +26,24 @@ const (
 )
 
 type globalProxyConfig struct {
-	Version        int    `json:"version"`
-	Enabled        bool   `json:"enabled"`
-	RawURL         string `json:"raw_url"`
-	DefaultCountry string `json:"default_country"`
+	Version          int    `json:"version"`
+	Enabled          bool   `json:"enabled"`
+	RawURL           string `json:"raw_url"`
+	DefaultCountry   string `json:"default_country"`
+	TraceNewAccounts bool   `json:"trace_new_accounts"`
 }
 
 type globalProxyPublic struct {
-	DefaultCountry string `json:"default_country"`
-	Enabled        bool   `json:"enabled"`
-	Configured     bool   `json:"configured"`
-	Scheme         string `json:"scheme,omitempty"`
-	Host           string `json:"host,omitempty"`
-	Username       string `json:"username,omitempty"`
-	PasswordSaved  bool   `json:"password_saved"`
-	ActiveCount    int    `json:"active_count"`
-	Summary        string `json:"summary"`
+	TraceNewAccounts bool   `json:"trace_new_accounts"`
+	DefaultCountry   string `json:"default_country"`
+	Enabled          bool   `json:"enabled"`
+	Configured       bool   `json:"configured"`
+	Scheme           string `json:"scheme,omitempty"`
+	Host             string `json:"host,omitempty"`
+	Username         string `json:"username,omitempty"`
+	PasswordSaved    bool   `json:"password_saved"`
+	ActiveCount      int    `json:"active_count"`
+	Summary          string `json:"summary"`
 }
 
 func (s *Server) globalProxyPath() string {
@@ -124,28 +126,31 @@ func publicFromGlobalProxy(cfg globalProxyConfig) globalProxyPublic {
 	raw := strings.TrimSpace(cfg.RawURL)
 	if raw == "" {
 		return globalProxyPublic{
-			DefaultCountry: country,
-			Enabled:        false,
-			Configured:     false,
-			Summary:        "未配置（走本机默认网络 / Clash）",
+			TraceNewAccounts: cfg.TraceNewAccounts,
+			DefaultCountry:   country,
+			Enabled:          false,
+			Configured:       false,
+			Summary:          "未配置（走本机默认网络 / Clash）",
 		}
 	}
 	parsed, err := gsa.ParseProxyURL(raw)
 	if err != nil {
 		return globalProxyPublic{
-			DefaultCountry: country,
-			Enabled:        false,
-			Configured:     false,
-			Summary:        "已保存配置无效，请重新填写",
+			TraceNewAccounts: cfg.TraceNewAccounts,
+			DefaultCountry:   country,
+			Enabled:          false,
+			Configured:       false,
+			Summary:          "已保存配置无效，请重新填写",
 		}
 	}
 	out := globalProxyPublic{
-		DefaultCountry: country,
-		Enabled:        cfg.Enabled,
-		Configured:     true,
-		Scheme:         parsed.Scheme,
-		Host:           parsed.Host,
-		Summary:        parsed.Scheme + "://" + parsed.Host,
+		TraceNewAccounts: cfg.TraceNewAccounts,
+		DefaultCountry:   country,
+		Enabled:          cfg.Enabled,
+		Configured:       true,
+		Scheme:           parsed.Scheme,
+		Host:             parsed.Host,
+		Summary:          parsed.Scheme + "://" + parsed.Host,
 	}
 	if parsed.User != nil {
 		out.Username = parsed.User.Username()
@@ -289,10 +294,11 @@ func (s *Server) serveGlobalProxy(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var input struct {
-		Enabled        *bool   `json:"enabled"`
-		Proxy          string  `json:"proxy"`
-		Clear          bool    `json:"clear"`
-		DefaultCountry *string `json:"default_country"`
+		Enabled          *bool   `json:"enabled"`
+		Proxy            string  `json:"proxy"`
+		Clear            bool    `json:"clear"`
+		DefaultCountry   *string `json:"default_country"`
+		TraceNewAccounts *bool   `json:"trace_new_accounts"`
 	}
 	if !readJSON(w, r, &input) {
 		return
@@ -308,7 +314,7 @@ func (s *Server) serveGlobalProxy(w http.ResponseWriter, r *http.Request) {
 	cfg, err := s.loadGlobalProxyLocked()
 	if err != nil {
 		// Clearing or explicitly replacing settings can recover a corrupt file.
-		if !input.Clear && strings.TrimSpace(input.Proxy) == "" && input.DefaultCountry == nil {
+		if !input.Clear && strings.TrimSpace(input.Proxy) == "" && input.DefaultCountry == nil && input.TraceNewAccounts == nil {
 			s.proxyMu.Unlock()
 			w.WriteHeader(http.StatusInternalServerError)
 			json.NewEncoder(w).Encode(map[string]any{"message": err.Error()})
@@ -317,6 +323,9 @@ func (s *Server) serveGlobalProxy(w http.ResponseWriter, r *http.Request) {
 		cfg = globalProxyConfig{Version: 1, DefaultCountry: "US"}
 	}
 	previous := cfg
+	if input.TraceNewAccounts != nil {
+		cfg.TraceNewAccounts = *input.TraceNewAccounts
+	}
 	if input.DefaultCountry != nil {
 		cfg.DefaultCountry = *input.DefaultCountry
 	}
@@ -370,13 +379,16 @@ func (s *Server) serveGlobalProxy(w http.ResponseWriter, r *http.Request) {
 		msg = fmt.Sprintf("已开启新号自动代理（%s）：添加新号时自动生效，所选地区 iTunes 开通后自动切回本机", pub.Summary)
 	}
 	if input.Clear {
-		msg = "已清除新号代理，新号默认地区保持不变"
+		msg = "已清除新号代理，新号默认地区与脱敏抓包设置保持不变"
 	} else {
 		countryName := "美国"
 		if cfg.DefaultCountry == "TR" {
 			countryName = "土耳其"
 		}
 		msg += "；之后添加的新号默认地区：" + countryName
+	}
+	if cfg.TraceNewAccounts {
+		msg += "；之后添加的新号启用脱敏抓包"
 	}
 	if updated > 0 {
 		msg += fmt.Sprintf("；已同步 %d 个开通中的新号", updated)

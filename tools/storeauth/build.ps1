@@ -31,7 +31,11 @@ try {
     }
     New-Item -ItemType Directory -Path ([IO.Path]::GetDirectoryName($OutputPath)) -Force | Out-Null
     Set-Location -LiteralPath $PSScriptRoot
-    & go build -mod=readonly -trimpath -o $OutputPath .
+    . (Join-Path $PSScriptRoot 'http-trace-build.ps1')
+    $httpTraceModule = New-StoreHTTPTraceBuildModule -ProjectRoot $projectRoot
+    & go test -mod=readonly -modfile $httpTraceModule ./...
+    if ($LASTEXITCODE -ne 0) { throw 'Store authentication helper tests failed.' }
+    & go build -mod=readonly -modfile $httpTraceModule -trimpath -o $OutputPath .
     if ($LASTEXITCODE -ne 0) {
         throw "Store authentication helper build failed (exit $LASTEXITCODE)."
     }

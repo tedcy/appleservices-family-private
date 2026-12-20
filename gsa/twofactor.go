@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/Laky-64/appleservices/internal/accountregion"
+	"github.com/Laky-64/appleservices/internal/httpcapture"
 	"github.com/Laky-64/http"
 	"howett.net/plist"
 )
@@ -110,7 +111,7 @@ func traceTwoFactorResponse(stage string, status int, headers map[string][]strin
 func (c *Client) twoFactorTransport() nethttp.RoundTripper {
 	if os.Getenv("APPLESERVICES_2FA_CONNECTION_PROFILE") == "pooled" {
 		if transport, ok := c.transport.(*authenticationTransport); ok {
-			return transport.shared
+			return httpcapture.Wrap(transport.shared, "login")
 		}
 	}
 	return c.transport

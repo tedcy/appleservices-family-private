@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/Laky-64/appleservices/gsa"
+	"github.com/Laky-64/appleservices/internal/httpcapture"
 	"github.com/Laky-64/appleservices/internal/netdiag"
 	"github.com/Laky-64/appleservices/internal/srp"
 )
@@ -120,7 +121,7 @@ func (c *HideMyEmailClient) resetHTTP() {
 	transport := gsa.AppleRootTransport().(*http.Transport)
 	transport.Proxy = nil
 	c.jar = &webSessionJar{CookieJar: jar}
-	c.http = &http.Client{Jar: c.jar, Transport: transport, Timeout: 35 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	c.http = &http.Client{Jar: c.jar, Transport: httpcapture.Wrap(transport, "icloud-web"), Timeout: 35 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 }
 
 func randomHex(bytesCount int) string {

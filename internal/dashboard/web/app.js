@@ -2014,6 +2014,7 @@ let globalProxyState = { enabled: false, configured: false, active_count: 0, sum
 function renderGlobalProxy(info) {
   globalProxyState = info || { enabled: false, configured: false, active_count: 0, summary: '未配置（走本机默认网络 / Clash）' };
   $('proxyDefaultCountry').value = globalProxyState.default_country || 'US';
+  $('proxyTraceNewAccounts').checked = !!globalProxyState.trace_new_accounts;
   const btn = $('proxyToggleButton');
   const label = $('proxyToggleText');
   if (btn && label) {
@@ -2052,7 +2053,7 @@ function setProxyTestMessage(message, kind = '') {
   el.classList.toggle('error', kind === 'error');
 }
 function setProxyDialogBusy(locked) {
-  ['proxyEnabled', 'proxyDefaultCountry', 'proxyInput', 'proxyTestButton', 'proxyClearButton', 'proxySaveButton'].forEach(id => {
+  ['proxyEnabled', 'proxyDefaultCountry', 'proxyTraceNewAccounts', 'proxyInput', 'proxyTestButton', 'proxyClearButton', 'proxySaveButton'].forEach(id => {
     const el = $(id);
     if (el) el.disabled = locked || (id === 'proxyClearButton' && !globalProxyState.configured);
   });
@@ -2115,7 +2116,7 @@ $('proxyForm')?.addEventListener('submit', async event => {
   setProxyDialogBusy(true);
   setProxyTestMessage('');
   try {
-    const res = await api('proxy', { enabled, proxy: raw, default_country: $('proxyDefaultCountry').value }, { account: '' });
+    const res = await api('proxy', { enabled, proxy: raw, default_country: $('proxyDefaultCountry').value, trace_new_accounts: $('proxyTraceNewAccounts').checked }, { account: '' });
     renderGlobalProxy(res.proxy);
     $('proxyInput').value = '';
     $('proxyDialog').close();

@@ -14,6 +14,7 @@ import (
 
 	"github.com/Laky-64/appleservices/gsa"
 	"github.com/Laky-64/appleservices/internal/accountregion"
+	"github.com/Laky-64/appleservices/internal/httpcapture"
 	"github.com/Laky-64/appleservices/internal/httpx"
 	"github.com/Laky-64/appleservices/internal/uuid"
 	"github.com/Laky-64/http"
@@ -163,7 +164,7 @@ func FetchDelegateTokens(anisetteHeaders map[string]string, username, adsid, pet
 	defer transport.(*nethttp.Transport).CloseIdleConnections()
 	result, err := http.ExecuteRequest(setupBaseFor(username)+path,
 		http.Method("POST"), http.Body(buf.Bytes()), http.Headers(headers),
-		http.Transport(transport), http.Timeout(30*time.Second))
+		http.Transport(httpcapture.Wrap(transport, "activation")), http.Timeout(30*time.Second))
 	return finishDelegate(result, err, adsid, path)
 }
 

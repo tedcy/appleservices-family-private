@@ -20,6 +20,7 @@ import (
 
 	"github.com/Laky-64/appleservices/gsa"
 	"github.com/Laky-64/appleservices/internal/backgroundexec"
+	"github.com/Laky-64/appleservices/internal/httpcapture"
 	"github.com/Laky-64/appleservices/internal/sap"
 	"howett.net/plist"
 )
@@ -82,7 +83,7 @@ func (skillPythonTransport) RoundTrip(req *http.Request) (*http.Response, error)
 
 func skillHTTPTransport() http.RoundTripper {
 	if os.Getenv("APPLESERVICES_SKILL_HTTP_PYTHON") == "1" {
-		return skillPythonTransport{}
+		return httpcapture.Wrap(skillPythonTransport{}, "itunes")
 	}
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.Proxy = nil
@@ -92,7 +93,7 @@ func skillHTTPTransport() http.RoundTripper {
 			CurvePreferences: []tls.CurveID{tls.X25519, tls.CurveP256, tls.CurveP384, tls.CurveP521},
 		}
 	}
-	return transport
+	return httpcapture.Wrap(transport, "itunes")
 }
 
 func skillMatchedHTTPTransport() http.RoundTripper {
@@ -106,7 +107,7 @@ func skillMatchedHTTPTransport() http.RoundTripper {
 		CurvePreferences: []tls.CurveID{tls.X25519, tls.CurveP256, tls.CurveP384, tls.CurveP521},
 	}
 	gsa.ApplyGlobalProxy(transport)
-	return transport
+	return httpcapture.Wrap(transport, "itunes")
 }
 
 // The successful standalone client used this XML layout and Go 1.21 TLS
@@ -144,7 +145,7 @@ func AuthenticateSignedSkillStore(ctx context.Context, appleID, password string,
 func AuthenticateMatchedSkillStore(ctx context.Context, appleID, password string, headers map[string]string, codeProvider func() (string, error)) (*StoreCommerceSession, error) {
 	transport := skillMatchedHTTPTransport()
 	if os.Getenv("APPLESERVICES_SKILL_HTTP_PYTHON") == "1" {
-		transport = skillPythonTransport{}
+		transport = httpcapture.Wrap(skillPythonTransport{}, "itunes")
 	}
 	session, err := authenticateSignedSkillStoreMode(ctx, appleID, password, headers, false, true, transport, codeProvider)
 	if ctx.Err() != nil {

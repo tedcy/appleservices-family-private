@@ -27,6 +27,7 @@ import (
 	"github.com/Laky-64/appleservices/icloud"
 	"github.com/Laky-64/appleservices/internal/accountregion"
 	"github.com/Laky-64/appleservices/internal/accountsetup"
+	"github.com/Laky-64/appleservices/internal/httpcapture"
 	"github.com/Laky-64/appleservices/nativeadi"
 	"howett.net/plist"
 )
@@ -544,7 +545,7 @@ func run() error {
 	}
 	transport := gsa.AppleRootTransport()
 	defer transport.(*http.Transport).CloseIdleConnections()
-	reader := &http.Client{Transport: transport, Jar: jar, Timeout: 30 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	reader := &http.Client{Transport: httpcapture.Wrap(transport, "activation"), Jar: jar, Timeout: 30 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	response, err := reader.Do(request)
 	if err != nil {
 		return fmt.Errorf("account setup transport failed")

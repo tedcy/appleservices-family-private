@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/Laky-64/appleservices/icloud"
+	"github.com/Laky-64/appleservices/internal/httpcapture"
 	"github.com/Laky-64/appleservices/internal/itunesstatus"
 )
 
@@ -63,9 +64,19 @@ func TestTRITunesWorkerStatusAndFailures(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			dir := t.TempDir()
+			if err := httpcapture.Enable(dir, filepath.Join(dir, "traces"), "TR"); err != nil {
+				t.Fatal(err)
+			}
 			f := &fakeTRStoreOnboarder{fakeUSStoreOnboarder: fakeUSStoreOnboarder{ready: tt.ready}, country: tt.country, resultCountry: tt.resultCountry, failure: tt.failure}
 			custom := `{"street1":"Custom Test Street","city":"Ankara","state":"Ankara","postal_code":"06420","phone_area_code":"532","phone_number":"7654321"}`
 			res := itunesOnboardingForCountry(context.Background(), dir, "owner@example.test", custom, "TR", false, f, nil)
+			_, markerErr := os.Stat(filepath.Join(dir, "onboarding-http-trace.json"))
+			if tt.wantOK && !os.IsNotExist(markerErr) {
+				t.Fatal("verified onboarding did not stop capture")
+			}
+			if !tt.wantOK && markerErr != nil {
+				t.Fatal("failed onboarding lost capture for retry")
+			}
 			if res.OK != tt.wantOK || f.checked != 1 || f.onboarded != tt.wantSubmits {
 				t.Fatalf("unexpected worker result: %+v checked=%d submitted=%d", res, f.checked, f.onboarded)
 			}

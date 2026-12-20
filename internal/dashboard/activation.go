@@ -16,6 +16,7 @@ import (
 
 	appleservices "github.com/Laky-64/appleservices"
 	"github.com/Laky-64/appleservices/internal/control"
+	"github.com/Laky-64/appleservices/internal/httpcapture"
 	"github.com/Laky-64/appleservices/internal/itunesstatus"
 )
 
@@ -100,10 +101,15 @@ func runActivationCommandWithPassword(ctx context.Context, root, appleID, passwo
 }
 
 func runActivationCommandWithPasswordAndProxy(ctx context.Context, root, appleID, password, proxyURL, executable string, args ...string) ([]byte, error) {
+	return runActivationCommandWithEnvironment(ctx, root, appleID, password, proxyURL, "", executable, args...)
+}
+
+func runActivationCommandWithEnvironment(ctx context.Context, root, appleID, password, proxyURL, accountDir, executable string, args ...string) ([]byte, error) {
 	command := exec.CommandContext(ctx, executable, args...)
 	configureProcess(command)
 	command.Dir = root
 	env := filteredActivationEnv(appleID)
+	env = httpcapture.Environment(env, accountDir)
 	if password != "" {
 		env = append(env, "APPLESERVICES_PASSWORD="+password)
 	}
@@ -146,7 +152,7 @@ func (s *Server) runActivationCmdWithPassword(ctx context.Context, root, dir, ap
 	if err != nil {
 		return nil, err
 	}
-	return runActivationCommandWithPasswordAndProxy(ctx, root, appleID, password, s.effectiveProxyForDir(dir, appleID), executable, args...)
+	return runActivationCommandWithEnvironment(ctx, root, appleID, password, s.effectiveProxyForDir(dir, appleID), dir, executable, args...)
 }
 
 func copyActivationTree(source, destination string) error {

@@ -804,6 +804,11 @@
       <option value="TR">土耳其</option>
     </select>
     <p class="cache-note">独立于代理开关，仅用于之后添加账号的初始化和 iTunes 默认地区；不自动更改已有账号地区。</p>
+    <label class="remember-login">
+      <input id="proxyTraceNewAccounts" type="checkbox">
+      <span>启用新号脱敏抓包</span>
+    </label>
+    <p class="cache-note">独立于代理，仅影响以后添加的账号；采集登录、iCloud 与 iTunes 初始化请求，核验开通后自动停止。文件保存在本机 .cache/new-account-traces，密码和凭据不会保留。</p>
     <div class="dialog-option-box">
       <label class="remember-login">
         <input id="proxyEnabled" type="checkbox">

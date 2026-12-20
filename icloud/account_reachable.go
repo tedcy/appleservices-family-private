@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/Laky-64/appleservices/gsa"
+	"github.com/Laky-64/appleservices/internal/httpcapture"
 	"github.com/Laky-64/appleservices/internal/netdiag"
 	"github.com/Laky-64/appleservices/internal/srp"
 )
@@ -80,7 +81,7 @@ func newAppleAccountClient(accountDir, appleID string) (*AppleAccountClient, err
 	if strings.TrimSpace(accountDir) != "" {
 		sessionPath = filepath.Join(accountDir, "account-management-session.json")
 	}
-	c := &AppleAccountClient{appleID: appleID, sessionPath: sessionPath, jar: jar, http: &http.Client{Jar: jar, Transport: transport, Timeout: 35 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}
+	c := &AppleAccountClient{appleID: appleID, sessionPath: sessionPath, jar: jar, http: &http.Client{Jar: jar, Transport: httpcapture.Wrap(transport, "icloud-web"), Timeout: 35 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}
 	_ = c.loadSavedSession()
 	return c, nil
 }

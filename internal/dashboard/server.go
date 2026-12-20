@@ -31,6 +31,7 @@ import (
 	"github.com/Laky-64/appleservices/internal/buildinfo"
 	"github.com/Laky-64/appleservices/internal/control"
 	"github.com/Laky-64/appleservices/internal/hmesync"
+	"github.com/Laky-64/appleservices/internal/httpcapture"
 	"github.com/Laky-64/appleservices/internal/itunesstatus"
 	"github.com/Laky-64/appleservices/internal/mailsetup"
 	"github.com/Laky-64/appleservices/nativeadi"
@@ -292,6 +293,10 @@ func (s *Server) addAccount(ctx context.Context, creds credentials) (control.Res
 		s.accountsMu.Unlock()
 		return control.Result{Message: "无法保存新账号的默认地区"}, ""
 	}
+	var traceErr error
+	if newAccountSettings.TraceNewAccounts {
+		traceErr = httpcapture.Enable(dir, filepath.Join(s.activationRoot(), ".cache", "new-account-traces", id), newAccountSettings.DefaultCountry)
+	}
 	if proxy := publicFromGlobalProxy(newAccountSettings); proxy.Enabled && proxy.Configured {
 		_ = markOnboardingProxy(dir)
 	}
@@ -304,6 +309,9 @@ func (s *Server) addAccount(ctx context.Context, creds credentials) (control.Res
 	s.accounts = append(s.accounts, account)
 	s.accountsMu.Unlock()
 	result := s.startAccount(ctx, account, creds)
+	if traceErr != nil {
+		result.Message += "；无法建立脱敏抓包目录，本次采集未启用"
+	}
 	return result, id
 }
 
@@ -1368,6 +1376,7 @@ func (s *Server) startInModeInternal(ctx context.Context, dir string, creds cred
 		command.Env = append(command.Env, "APPLESERVICES_SOCKS_PROXY="+proxyURL)
 	}
 	command.Stdout, command.Stderr = output, diagnostic
+	command.Env = httpcapture.Environment(command.Env, dir)
 	if ctx.Err() != nil {
 		return control.Result{Message: "连接请求已取消或超时，请重新连接"}
 	}

@@ -38,5 +38,7 @@ They never include upstream error strings, response metadata or account objects.
 Input and output are each limited to 1 MiB, state to 512 KiB, and cookie settings
 to 512 cookies. Keychain operations and cookie persistence are memory-only.
 
-Run unit tests from this directory with `go test ./...`; they do not contact
-Apple or load public runtime assets.
+`build.ps1` prepares a version-checked copy of the pinned dependency, adds the
+optional HTTP capture callback, then runs unit tests before building. The Go
+module cache is not edited. Unit tests do not contact Apple or load public runtime
+assets. See [capture and standalone test instructions](../../docs/new-account-http-capture.md).

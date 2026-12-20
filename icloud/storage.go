@@ -15,13 +15,14 @@ import (
 	"time"
 
 	"github.com/Laky-64/appleservices/gsa"
+	"github.com/Laky-64/appleservices/internal/httpcapture"
 	"howett.net/plist"
 )
 
 func newStorageHTTPClient() (*http.Client, func()) {
 	transport := gsa.AppleRootTransport().(*http.Transport)
 	client := &http.Client{
-		Transport:     transport,
+		Transport:     httpcapture.Wrap(transport, "icloud"),
 		Timeout:       30 * time.Second,
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
