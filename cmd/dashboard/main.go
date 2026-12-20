@@ -17,7 +17,7 @@ func main() {
 	python := flag.String("python", "python", "64-bit Python executable")
 	macPushSetup := flag.String("mac-push-setup", "./tools/mac-push-check.py", "account-isolated Mac APS bootstrap")
 	port := flag.Int("port", 18741, "loopback dashboard port")
-	resumeAccounts := flag.Bool("resume-accounts", true, "start saved accounts that have no running worker on dashboard startup")
+	resumeAccounts := flag.Bool("resume-accounts", false, "explicitly start eligible saved accounts without a running worker; default only attaches to existing workers")
 	autoApproveRequests := flag.Bool("auto-approve-requests", true, "automatically approve incoming Apple sign-in and account unlock requests")
 	refreshEvery := flag.Duration("refresh-every", dashboard.DefaultRefreshEvery, "interval between background account session renewals")
 	flag.Parse()
