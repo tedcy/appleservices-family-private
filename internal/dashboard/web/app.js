@@ -826,7 +826,11 @@ function itunesTargetCountry(view) {
     itunesCountryAccount = view.selected;
     itunesCountryChoice = '';
   }
-  return itunesCountryChoice || (view.store_region_code === 'TR' ? 'TR' : 'US');
+  if (itunesCountryChoice) return itunesCountryChoice;
+  const store = view.itunes_store;
+  if (store?.onboarded && (view.store_region_code === 'US' || view.store_region_code === 'TR')) return view.store_region_code;
+  if (store?.target_country === 'US' || store?.target_country === 'TR') return store.target_country;
+  return view.store_region_code === 'TR' ? 'TR' : 'US';
 }
 
 function itunesStateForCountry(view, country) {
@@ -2009,6 +2013,7 @@ $('serverRecoveryEnabled').addEventListener('change', async () => {
 let globalProxyState = { enabled: false, configured: false, active_count: 0, summary: '未配置（走本机默认网络 / Clash）' };
 function renderGlobalProxy(info) {
   globalProxyState = info || { enabled: false, configured: false, active_count: 0, summary: '未配置（走本机默认网络 / Clash）' };
+  $('proxyDefaultCountry').value = globalProxyState.default_country || 'US';
   const btn = $('proxyToggleButton');
   const label = $('proxyToggleText');
   if (btn && label) {
@@ -2047,7 +2052,7 @@ function setProxyTestMessage(message, kind = '') {
   el.classList.toggle('error', kind === 'error');
 }
 function setProxyDialogBusy(locked) {
-  ['proxyEnabled', 'proxyInput', 'proxyTestButton', 'proxyClearButton', 'proxySaveButton'].forEach(id => {
+  ['proxyEnabled', 'proxyDefaultCountry', 'proxyInput', 'proxyTestButton', 'proxyClearButton', 'proxySaveButton'].forEach(id => {
     const el = $(id);
     if (el) el.disabled = locked || (id === 'proxyClearButton' && !globalProxyState.configured);
   });
@@ -2110,7 +2115,7 @@ $('proxyForm')?.addEventListener('submit', async event => {
   setProxyDialogBusy(true);
   setProxyTestMessage('');
   try {
-    const res = await api('proxy', { enabled, proxy: raw }, { account: '' });
+    const res = await api('proxy', { enabled, proxy: raw, default_country: $('proxyDefaultCountry').value }, { account: '' });
     renderGlobalProxy(res.proxy);
     $('proxyInput').value = '';
     $('proxyDialog').close();

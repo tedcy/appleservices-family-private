@@ -4,6 +4,7 @@ package dashboard
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -11,6 +12,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/Laky-64/appleservices/internal/itunesstatus"
 )
 
 func TestGlobalProxySettingsLifecycle(t *testing.T) {
@@ -49,11 +52,22 @@ func TestGlobalProxySettingsLifecycle(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &pub); err != nil {
 		t.Fatalf("decode GET /api/proxy: %v", err)
 	}
-	if pub.Enabled || pub.Configured {
+	if pub.Enabled || pub.Configured || pub.DefaultCountry != "US" {
 		t.Fatalf("expected initial unconfigured/disabled, got %+v", pub)
 	}
 	if srv.effectiveGlobalProxy() != "" {
 		t.Fatalf("expected empty effectiveGlobalProxy initially")
+	}
+	// Country can be saved before any proxy exists, and invalid input is rejected.
+	rec = doReq("POST", "/api/proxy", map[string]any{"default_country": "TR"})
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"default_country":"TR"`) {
+		t.Fatalf("country-only save failed: %d %s", rec.Code, rec.Body.String())
+	}
+	for _, invalid := range []string{"", "FR", "tr"} {
+		rec = doReq("POST", "/api/proxy", map[string]any{"default_country": invalid})
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("invalid country %q was accepted", invalid)
+		}
 	}
 
 	// 2. Save 1024proxy format and enable.
@@ -89,7 +103,7 @@ func TestGlobalProxySettingsLifecycle(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &pub); err != nil {
 		t.Fatalf("decode GET: %v", err)
 	}
-	if !pub.Enabled || !pub.Configured || !pub.PasswordSaved || pub.Host != "us.1024proxy.io:3000" {
+	if !pub.Enabled || !pub.Configured || !pub.PasswordSaved || pub.Host != "us.1024proxy.io:3000" || pub.DefaultCountry != "TR" {
 		t.Fatalf("unexpected public proxy state: %+v", pub)
 	}
 
@@ -128,12 +142,98 @@ func TestGlobalProxySettingsLifecycle(t *testing.T) {
 		t.Fatalf("expected saved proxy restored after re-enable")
 	}
 
-	// 5. Clear removes config.
+	// Clear removes the proxy credentials while retaining the independent country.
 	rec = doReq("POST", "/api/proxy", map[string]any{"clear": true})
 	if rec.Code != http.StatusOK {
 		t.Fatalf("POST /api/proxy clear status=%d body=%s", rec.Code, rec.Body.String())
 	}
 	if srv.effectiveGlobalProxy() != "" {
 		t.Fatalf("expected empty effectiveGlobalProxy after clear")
+	}
+	cfg, err := srv.loadGlobalProxyLocked()
+	if err != nil || cfg.Enabled || cfg.RawURL != "" || cfg.DefaultCountry != "TR" {
+		t.Fatalf("clear lost the country or retained proxy credentials: %+v %v", cfg, err)
+	}
+	rec = doReq("GET", "/api/proxy", nil)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"default_country":"TR"`) || strings.Contains(rec.Body.String(), "user-us-ca") {
+		t.Fatal("public state after clear was not country-only")
+	}
+}
+
+func TestLegacyProxySettingsDefaultToUS(t *testing.T) {
+	srv, err := New(Config{Dir: t.TempDir(), Port: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.listener.Close()
+	sealed, err := protectGlobalProxy([]byte(`{"version":1,"enabled":false,"raw_url":""}`), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(srv.globalProxyPath(), sealed, 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := srv.loadGlobalProxyLocked()
+	if err != nil || cfg.DefaultCountry != "US" || publicFromGlobalProxy(cfg).DefaultCountry != "US" {
+		t.Fatalf("legacy default: %+v %v", cfg, err)
+	}
+}
+
+func TestNewAccountCountrySurvivesDefaultChangesAndRestart(t *testing.T) {
+	root := t.TempDir()
+	config := Config{Dir: root, Worker: filepath.Join(root, "missing-worker.exe"), Port: 0}
+	srv, err := New(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.listener.Close()
+	_, oldID := srv.addAccount(context.Background(), credentials{AppleID: "old@example.test", Password: "synthetic"})
+	old := srv.lookup(oldID)
+	if old == nil {
+		t.Fatal("could not register offline fixture")
+	}
+	ready := &itunesstatus.State{AppleID: old.AppleID, TargetCountry: "US", CountryRegion: "United States", Phase: "ready", Onboarded: true}
+	if err := ready.Save(old.Dir); err != nil {
+		t.Fatal(err)
+	}
+	oldPath := filepath.Join(old.Dir, "itunes-store-status.json")
+	before, err := os.ReadFile(oldPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.saveGlobalProxyLocked(globalProxyConfig{DefaultCountry: "TR"}); err != nil {
+		t.Fatal(err)
+	}
+	_, newID := srv.addAccount(context.Background(), credentials{AppleID: "new@example.test", Password: "synthetic"})
+	newAccount := srv.lookup(newID)
+	if newAccount == nil {
+		t.Fatal("could not add account with country-only config")
+	}
+	if err := srv.saveGlobalProxyLocked(globalProxyConfig{DefaultCountry: "US"}); err != nil {
+		t.Fatal(err)
+	}
+	// A duplicate add must not overwrite the new account's original TR target.
+	if _, id := srv.addAccount(context.Background(), credentials{AppleID: newAccount.AppleID, Password: "synthetic"}); id != newID {
+		t.Fatal("duplicate account was not retained")
+	}
+	reopened, err := New(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.listener.Close()
+	restored := reopened.lookup(newID)
+	if restored == nil {
+		t.Fatal("new account did not survive restart")
+	}
+	state, err := itunesstatus.Load(restored.Dir, restored.AppleID)
+	if err != nil || state.TargetCountry != "TR" || state.Phase != "pending" || state.Onboarded {
+		t.Fatalf("new account target was lost: %+v %v", state, err)
+	}
+	if country, err := activationTargetCountry(restored.Dir, restored.AppleID); err != nil || country != "TR" {
+		t.Fatalf("manual activation retry lost TR target: %q %v", country, err)
+	}
+	after, err := os.ReadFile(oldPath)
+	if err != nil || !bytes.Equal(before, after) {
+		t.Fatal("changing defaults modified an already onboarded account")
 	}
 }

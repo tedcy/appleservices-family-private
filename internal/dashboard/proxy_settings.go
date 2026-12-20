@@ -26,20 +26,22 @@ const (
 )
 
 type globalProxyConfig struct {
-	Version int    `json:"version"`
-	Enabled bool   `json:"enabled"`
-	RawURL  string `json:"raw_url"`
+	Version        int    `json:"version"`
+	Enabled        bool   `json:"enabled"`
+	RawURL         string `json:"raw_url"`
+	DefaultCountry string `json:"default_country"`
 }
 
 type globalProxyPublic struct {
-	Enabled       bool   `json:"enabled"`
-	Configured    bool   `json:"configured"`
-	Scheme        string `json:"scheme,omitempty"`
-	Host          string `json:"host,omitempty"`
-	Username      string `json:"username,omitempty"`
-	PasswordSaved bool   `json:"password_saved"`
-	ActiveCount   int    `json:"active_count"`
-	Summary       string `json:"summary"`
+	DefaultCountry string `json:"default_country"`
+	Enabled        bool   `json:"enabled"`
+	Configured     bool   `json:"configured"`
+	Scheme         string `json:"scheme,omitempty"`
+	Host           string `json:"host,omitempty"`
+	Username       string `json:"username,omitempty"`
+	PasswordSaved  bool   `json:"password_saved"`
+	ActiveCount    int    `json:"active_count"`
+	Summary        string `json:"summary"`
 }
 
 func (s *Server) globalProxyPath() string {
@@ -49,7 +51,7 @@ func (s *Server) globalProxyPath() string {
 func (s *Server) loadGlobalProxyLocked() (globalProxyConfig, error) {
 	data, err := os.ReadFile(s.globalProxyPath())
 	if errors.Is(err, os.ErrNotExist) {
-		return globalProxyConfig{Version: 1}, nil
+		return globalProxyConfig{Version: 1, DefaultCountry: "US"}, nil
 	}
 	if err != nil {
 		return globalProxyConfig{}, errors.New("无法读取全局代理配置")
@@ -65,6 +67,12 @@ func (s *Server) loadGlobalProxyLocked() (globalProxyConfig, error) {
 	if cfg.Version == 0 {
 		cfg.Version = 1
 	}
+	if cfg.DefaultCountry == "" {
+		cfg.DefaultCountry = "US"
+	}
+	if cfg.DefaultCountry != "US" && cfg.DefaultCountry != "TR" {
+		return globalProxyConfig{}, errors.New("新号默认地区无效，请重新保存新号设置")
+	}
 	return cfg, nil
 }
 
@@ -73,6 +81,9 @@ func (s *Server) saveGlobalProxyLocked(cfg globalProxyConfig) error {
 		return errors.New("无法写入状态目录")
 	}
 	cfg.Version = 1
+	if cfg.DefaultCountry == "" {
+		cfg.DefaultCountry = "US"
+	}
 	plain, err := json.Marshal(cfg)
 	if err != nil {
 		return errors.New("无法编码全局代理配置")
@@ -105,36 +116,36 @@ func (s *Server) saveGlobalProxyLocked(cfg globalProxyConfig) error {
 	return nil
 }
 
-func (s *Server) clearGlobalProxyLocked() error {
-	if err := os.Remove(s.globalProxyPath()); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return errors.New("无法清除全局代理配置")
-	}
-	return nil
-}
-
 func publicFromGlobalProxy(cfg globalProxyConfig) globalProxyPublic {
+	country := cfg.DefaultCountry
+	if country == "" {
+		country = "US"
+	}
 	raw := strings.TrimSpace(cfg.RawURL)
 	if raw == "" {
 		return globalProxyPublic{
-			Enabled:    false,
-			Configured: false,
-			Summary:    "未配置（走本机默认网络 / Clash）",
+			DefaultCountry: country,
+			Enabled:        false,
+			Configured:     false,
+			Summary:        "未配置（走本机默认网络 / Clash）",
 		}
 	}
 	parsed, err := gsa.ParseProxyURL(raw)
 	if err != nil {
 		return globalProxyPublic{
-			Enabled:    false,
-			Configured: false,
-			Summary:    "已保存配置无效，请重新填写",
+			DefaultCountry: country,
+			Enabled:        false,
+			Configured:     false,
+			Summary:        "已保存配置无效，请重新填写",
 		}
 	}
 	out := globalProxyPublic{
-		Enabled:    cfg.Enabled,
-		Configured: true,
-		Scheme:     parsed.Scheme,
-		Host:       parsed.Host,
-		Summary:    parsed.Scheme + "://" + parsed.Host,
+		DefaultCountry: country,
+		Enabled:        cfg.Enabled,
+		Configured:     true,
+		Scheme:         parsed.Scheme,
+		Host:           parsed.Host,
+		Summary:        parsed.Scheme + "://" + parsed.Host,
 	}
 	if parsed.User != nil {
 		out.Username = parsed.User.Username()
@@ -278,46 +289,41 @@ func (s *Server) serveGlobalProxy(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var input struct {
-		Enabled *bool  `json:"enabled"`
-		Proxy   string `json:"proxy"`
-		Clear   bool   `json:"clear"`
+		Enabled        *bool   `json:"enabled"`
+		Proxy          string  `json:"proxy"`
+		Clear          bool    `json:"clear"`
+		DefaultCountry *string `json:"default_country"`
 	}
 	if !readJSON(w, r, &input) {
 		return
 	}
 
-	s.proxyMu.Lock()
-	if input.Clear {
-		err := s.clearGlobalProxyLocked()
-		s.proxyMu.Unlock()
-		if err != nil {
-			w.WriteHeader(http.StatusInternalServerError)
-			json.NewEncoder(w).Encode(map[string]any{"message": err.Error()})
-			return
-		}
-		updated := s.broadcastGlobalProxy(r.Context(), "")
-		json.NewEncoder(w).Encode(map[string]any{
-			"ok":              true,
-			"message":         "已清除新号代理配置，新添加账号将走本机网络 / Clash",
-			"proxy":           publicFromGlobalProxy(globalProxyConfig{Version: 1}),
-			"workers_updated": updated,
-		})
+	if input.DefaultCountry != nil && *input.DefaultCountry != "US" && *input.DefaultCountry != "TR" {
+		w.WriteHeader(http.StatusBadRequest)
+		json.NewEncoder(w).Encode(map[string]any{"message": "新号默认地区仅支持美国（US）或土耳其（TR）"})
 		return
 	}
 
+	s.proxyMu.Lock()
 	cfg, err := s.loadGlobalProxyLocked()
 	if err != nil {
-		// Allow overwriting a corrupted config when a new proxy is supplied.
-		if strings.TrimSpace(input.Proxy) == "" {
+		// Clearing or explicitly replacing settings can recover a corrupt file.
+		if !input.Clear && strings.TrimSpace(input.Proxy) == "" && input.DefaultCountry == nil {
 			s.proxyMu.Unlock()
 			w.WriteHeader(http.StatusInternalServerError)
 			json.NewEncoder(w).Encode(map[string]any{"message": err.Error()})
 			return
 		}
-		cfg = globalProxyConfig{Version: 1}
+		cfg = globalProxyConfig{Version: 1, DefaultCountry: "US"}
+	}
+	previous := cfg
+	if input.DefaultCountry != nil {
+		cfg.DefaultCountry = *input.DefaultCountry
 	}
 
-	if raw := strings.TrimSpace(input.Proxy); raw != "" {
+	if input.Clear {
+		cfg.Enabled, cfg.RawURL = false, ""
+	} else if raw := strings.TrimSpace(input.Proxy); raw != "" {
 		parsed, parseErr := gsa.ParseProxyURL(raw)
 		if parseErr != nil {
 			s.proxyMu.Unlock()
@@ -328,7 +334,7 @@ func (s *Server) serveGlobalProxy(w http.ResponseWriter, r *http.Request) {
 		cfg.RawURL = parsed.String()
 	}
 
-	if input.Enabled != nil {
+	if input.Enabled != nil && !input.Clear {
 		cfg.Enabled = *input.Enabled
 	}
 
@@ -349,14 +355,28 @@ func (s *Server) serveGlobalProxy(w http.ResponseWriter, r *http.Request) {
 	effective := ""
 	if cfg.Enabled {
 		effective = cfg.RawURL
-		pub.ActiveCount = s.activeOnboardingProxyCount()
 	}
 	s.proxyMu.Unlock()
+	if cfg.Enabled {
+		pub.ActiveCount = s.activeOnboardingProxyCount()
+	}
 
-	updated := s.broadcastGlobalProxy(r.Context(), effective)
+	updated := 0
+	if input.Clear || previous.Enabled != cfg.Enabled || previous.RawURL != cfg.RawURL {
+		updated = s.broadcastGlobalProxy(r.Context(), effective)
+	}
 	msg := "已关闭新号自动代理，所有账号走本机默认网络 / Clash"
 	if cfg.Enabled {
-		msg = fmt.Sprintf("已开启新号自动代理（%s）：添加新号时自动生效，美区 iTunes 开通后自动切回本机", pub.Summary)
+		msg = fmt.Sprintf("已开启新号自动代理（%s）：添加新号时自动生效，所选地区 iTunes 开通后自动切回本机", pub.Summary)
+	}
+	if input.Clear {
+		msg = "已清除新号代理，新号默认地区保持不变"
+	} else {
+		countryName := "美国"
+		if cfg.DefaultCountry == "TR" {
+			countryName = "土耳其"
+		}
+		msg += "；之后添加的新号默认地区：" + countryName
 	}
 	if updated > 0 {
 		msg += fmt.Sprintf("；已同步 %d 个开通中的新号", updated)

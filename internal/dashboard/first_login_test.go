@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/Laky-64/appleservices"
+	"github.com/Laky-64/appleservices/internal/itunesstatus"
 	"github.com/Laky-64/appleservices/internal/mailsetup"
 )
 
@@ -67,8 +68,9 @@ func TestFirstLoginCreatesIdentityBeforePushAndReusesItOnRetry(t *testing.T) {
 	if mailErr != nil || !mail.AutoCreate || mail.Phase != "pending" || mail.Submitted {
 		t.Fatal("new account did not retain its unsubmitted mailbox task across failed login/retry")
 	}
-	if _, err := os.Stat(filepath.Join(accountDir, "itunes-store-status.json")); !os.IsNotExist(err) {
-		t.Fatal("new account queued iTunes onboarding without a user action")
+	store, storeErr := itunesstatus.Load(accountDir, creds.AppleID)
+	if storeErr != nil || store.TargetCountry != "US" || store.Phase != "pending" || store.Onboarded || store.CountryRegion != "" {
+		t.Fatal("new account did not retain its unsubmitted iTunes target across failed login/retry")
 	}
 	if err != nil || bytes.Contains(data, []byte(creds.Password)) {
 		t.Fatal("registry unavailable or contains the password")

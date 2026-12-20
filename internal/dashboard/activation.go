@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"os"
@@ -15,6 +16,7 @@ import (
 
 	appleservices "github.com/Laky-64/appleservices"
 	"github.com/Laky-64/appleservices/internal/control"
+	"github.com/Laky-64/appleservices/internal/itunesstatus"
 )
 
 func verifiedGSACheckpointReady(dir, appleID string) bool {
@@ -38,7 +40,7 @@ func activationTermsURLs(region string) (string, string) {
 	return icloudURL, mediaURL
 }
 
-func parseActivationPlan(output []byte) (*control.ActivationInfo, error) {
+func parseActivationPlan(output []byte, country string) (*control.ActivationInfo, error) {
 	for _, line := range strings.Split(string(output), "\n") {
 		var value struct {
 			TermsPlan     bool   `json:"terms-plan"`
@@ -49,8 +51,11 @@ func parseActivationPlan(output []byte) (*control.ActivationInfo, error) {
 		if json.Unmarshal([]byte(strings.TrimSpace(line)), &value) != nil || !value.TermsPlan {
 			continue
 		}
-		if value.Region == "" || value.ICloudVersion == "" {
+		if len(value.Region) != 2 || value.Region[0] < 'A' || value.Region[0] > 'Z' || value.Region[1] < 'A' || value.Region[1] > 'Z' || value.ICloudVersion == "" {
 			return nil, errors.New("Apple 未返回完整条款版本")
+		}
+		if value.Region != country {
+			return nil, fmt.Errorf("Apple 返回的条款地区为 %s，与所选 %s 不一致，已停止提交；请先核实账号地区", value.Region, country)
 		}
 		icloudURL, mediaURL := activationTermsURLs(value.Region)
 		return &control.ActivationInfo{Required: true, Region: value.Region, ICloudVersion: value.ICloudVersion, MediaVersion: value.MediaVersion, ICloudTermsURL: icloudURL, MediaTermsURL: mediaURL}, nil
@@ -114,10 +119,36 @@ func runActivationCommandWithPasswordAndProxy(ctx context.Context, root, appleID
 }
 
 func (s *Server) runActivationCmd(ctx context.Context, root, dir, appleID, executable string, args ...string) ([]byte, error) {
-	return runActivationCommandWithPasswordAndProxy(ctx, root, appleID, "", s.effectiveProxyForDir(dir, appleID), executable, args...)
+	return s.runActivationCmdWithPassword(ctx, root, dir, appleID, "", executable, args...)
+}
+
+func activationTargetCountry(dir, appleID string) (string, error) {
+	state, err := itunesstatus.Load(dir, appleID)
+	if os.IsNotExist(err) {
+		return "US", nil // Legacy accounts have no initialization target.
+	}
+	if err != nil {
+		return "", errors.New("无法读取账号初始化地区，请先核实 iTunes Store 状态")
+	}
+	return state.TargetCountry, nil
+}
+
+func activationCommandArgs(dir, appleID, executable string, args []string) ([]string, error) {
+	if !strings.EqualFold(filepath.Base(executable), "accountsetupcheck.exe") {
+		return args, nil
+	}
+	country, err := activationTargetCountry(dir, appleID)
+	if err != nil {
+		return nil, err
+	}
+	return append(append([]string(nil), args...), "-country", country), nil
 }
 
 func (s *Server) runActivationCmdWithPassword(ctx context.Context, root, dir, appleID, password, executable string, args ...string) ([]byte, error) {
+	args, err := activationCommandArgs(dir, appleID, executable, args)
+	if err != nil {
+		return nil, err
+	}
 	return runActivationCommandWithPasswordAndProxy(ctx, root, appleID, password, s.effectiveProxyForDir(dir, appleID), executable, args...)
 }
 
@@ -273,6 +304,10 @@ func (p *activationPassword) take() string {
 }
 
 func (s *Server) activationPlan(ctx context.Context, account *Account, runDir string, fallback *activationPassword) (*control.ActivationInfo, string, bool, error) {
+	country, err := activationTargetCountry(account.Dir, account.AppleID)
+	if err != nil {
+		return nil, "", false, err
+	}
 	root := s.activationRoot()
 	helper := filepath.Join(filepath.Dir(s.config.Worker), "accountsetupcheck.exe")
 	resumePath := filepath.Join(account.Dir, "session.json")
@@ -287,7 +322,7 @@ func (s *Server) activationPlan(ctx context.Context, account *Account, runDir st
 				refreshedOut, refreshErr := s.runActivationCmdWithPassword(ctx, root, account.Dir, account.AppleID, password, helper,
 					"-dir", account.Dir, "-checkpoint", refreshed, "-dump", refreshDump)
 				if refreshErr == nil {
-					plan, planErr := parseActivationPlan(refreshedOut)
+					plan, planErr := parseActivationPlan(refreshedOut, country)
 					if planErr == nil {
 						_ = replaceGSACheckpoint(refreshed, resumePath, account.AppleID)
 						return plan, refreshed, true, nil
@@ -306,7 +341,7 @@ func (s *Server) activationPlan(ctx context.Context, account *Account, runDir st
 		}
 		return nil, "", false, errors.New("无法读取 Apple 当前条款状态")
 	}
-	plan, err := parseActivationPlan(output)
+	plan, err := parseActivationPlan(output, country)
 	return plan, resumePath, err == nil, err
 }
 
@@ -561,6 +596,8 @@ func (s *Server) runActivation(parent context.Context, account *Account, accept 
 				if early != nil {
 					return *early
 				}
+			} else if retryErr != nil {
+				return control.Result{Message: retryErr.Error(), Stage: "activation-plan"}
 			}
 		}
 	}

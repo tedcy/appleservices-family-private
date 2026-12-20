@@ -9,16 +9,67 @@ import (
 	"testing"
 
 	appleservices "github.com/Laky-64/appleservices"
+	"github.com/Laky-64/appleservices/internal/itunesstatus"
 )
 
 func TestParseActivationPlanReturnsOnlySafeTermsMetadata(t *testing.T) {
 	output := []byte("diagnostic\n" + `{"terms-plan":true,"region":"US","icloud-version":"630101","media-version":"290571"}` + "\n")
-	plan, err := parseActivationPlan(output)
+	plan, err := parseActivationPlan(output, "US")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if !plan.Required || activationTuple(plan) != "US:630101:290571" || plan.ICloudTermsURL == "" || plan.MediaTermsURL == "" {
 		t.Fatalf("unexpected activation plan: %#v", plan)
+	}
+}
+
+func TestActivationPlanChecksRequestedCountry(t *testing.T) {
+	for _, country := range []string{"US", "TR"} {
+		output := []byte(`{"terms-plan":true,"region":"` + country + `","icloud-version":"630101","media-version":"290571"}`)
+		if plan, err := parseActivationPlan(output, country); err != nil || plan.Region != country {
+			t.Fatalf("matching country %s: plan=%v err=%v", country, plan, err)
+		}
+		other := "TR"
+		if country == "TR" {
+			other = "US"
+		}
+		if plan, err := parseActivationPlan(output, other); err == nil || plan != nil || !strings.Contains(err.Error(), "已停止提交") {
+			t.Fatalf("mismatched country was accepted: plan=%v err=%v", plan, err)
+		}
+	}
+}
+
+func TestActivationCountryUsesExistingITunesState(t *testing.T) {
+	dir := t.TempDir()
+	const appleID = "owner@example.test"
+	helper := filepath.Join(dir, "accountsetupcheck.exe")
+	args := []string{"-dir", dir, "-resume", "session.json"}
+	got, err := activationCommandArgs(dir, appleID, helper, args)
+	if err != nil || !slices.Equal(got[len(got)-2:], []string{"-country", "US"}) {
+		t.Fatalf("legacy activation country: %v %v", got, err)
+	}
+	state := &itunesstatus.State{AppleID: appleID, TargetCountry: "TR", Phase: "pending"}
+	if err := state.Save(dir); err != nil {
+		t.Fatal(err)
+	}
+	for _, flags := range [][]string{args, {"-accept-terms", "-terms-only"}, {"-delegate-only", "-checkpoint", "retry.json"}} {
+		got, err = activationCommandArgs(dir, appleID, helper, flags)
+		if err != nil || !slices.Equal(got[len(got)-2:], []string{"-country", "TR"}) {
+			t.Fatalf("saved country was not passed to helper: %v %v", got, err)
+		}
+	}
+	got, err = activationCommandArgs(dir, appleID, "python.exe", args)
+	if err != nil || !slices.Equal(got, args) {
+		t.Fatalf("country leaked to another tool: %v %v", got, err)
+	}
+	if _, err := activationCommandArgs(dir, "other@example.test", helper, args); err == nil {
+		t.Fatal("another account's target was accepted")
+	}
+	if err := os.WriteFile(filepath.Join(dir, "itunes-store-status.json"), []byte(`{`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := activationCommandArgs(dir, appleID, helper, args); err == nil {
+		t.Fatal("corrupt target silently fell back to US")
 	}
 }
 

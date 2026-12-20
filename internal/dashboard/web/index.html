@@ -798,6 +798,12 @@
       <button class="dialog-close" id="proxyClose" type="button" aria-label="关闭">×</button>
     </div>
     <p class="cache-note">开启后，仅对通过「添加账号」新建的账号自动启用此代理（涵盖登录、iCloud 激活、@icloud.com 邮箱、iTunes Store 开通）；已有账号始终走本机 Clash。所选地区 iTunes 开通完成后，新号会自动切回本机 Clash，无需手动关闭。</p>
+    <label for="proxyDefaultCountry">新号默认地区</label>
+    <select id="proxyDefaultCountry">
+      <option value="US">美国</option>
+      <option value="TR">土耳其</option>
+    </select>
+    <p class="cache-note">独立于代理开关，仅用于之后添加账号的初始化和 iTunes 默认地区；不自动更改已有账号地区。</p>
     <div class="dialog-option-box">
       <label class="remember-login">
         <input id="proxyEnabled" type="checkbox">
@@ -810,7 +816,7 @@
     <p id="proxyTestResult" class="proxy-test-result" role="status" hidden></p>
     <div class="button-row proxy-dialog-actions">
       <button class="button button-light" id="proxyTestButton" type="button">测试连通性</button>
-      <button class="button button-light" id="proxyClearButton" type="button">清除配置</button>
+      <button class="button button-light" id="proxyClearButton" type="button">清除代理</button>
       <button class="button button-primary" id="proxySaveButton" type="submit">保存并生效</button>
     </div>
   </form>

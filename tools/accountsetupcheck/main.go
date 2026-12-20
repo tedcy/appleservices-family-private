@@ -56,8 +56,16 @@ func readStorageOffers(ctx context.Context, username, dsid, adsid, token, storag
 	return nil
 }
 
+func checkTermsCountry(actual, target string) error {
+	if actual != target {
+		return fmt.Errorf("Apple terms country %s does not match requested %s; update not submitted", actual, target)
+	}
+	return nil
+}
+
 func run() error {
 	dir := flag.String("dir", "", "account state directory")
+	country := flag.String("country", "US", "initialization country: US or TR; does not migrate an existing account")
 	nativeProfile := flag.String("native-profile", "", "explicit isolated native profile for the same bound device; default is account native-adi")
 	nativeOnly := flag.Bool("native-only", false, "validate only this bound profile's native ADI; no account login, SMS, terms or delegate")
 	devicesOnly := flag.Bool("devices-only", false, "read account devices after authentication; no registration, SMS or account writes")
@@ -81,6 +89,9 @@ func run() error {
 	termsAccepted := flag.Bool("terms-accepted", false, "add the reference cookie after this account's verified terms success")
 	icloudCheckpoint := flag.String("icloud-checkpoint", "", "private accepted iCloud session output; separate from live dashboard session")
 	flag.Parse()
+	if *country != "US" && *country != "TR" {
+		return fmt.Errorf("country must be US or TR")
+	}
 	if *dir == "" || (*dump == "" && !*nativeOnly && *icloudResume == "") {
 		return fmt.Errorf("dir and private dump are required")
 	}
@@ -503,7 +514,7 @@ func run() error {
 	request.Header.Set("X-MMe-Client-Info", info)
 	for key, value := range map[string]string{
 		"X-Apple-I-Current-Application": "com.apple.systempreferences.AppleIDSettings", "X-Apple-I-Current-Application-Version": "1",
-		"X-MMe-Country": "US", "X-MMe-Language": "en,en-US", "X-Apple-I-Device-Type": "1",
+		"X-MMe-Country": *country, "X-MMe-Language": "en,en-US", "X-Apple-I-Device-Type": "1",
 		"Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8", "Accept-Language": "en-US,en", "Content-Type": "text/plist",
 		"Origin": "null", "Sec-Fetch-Dest": "document", "Sec-Fetch-Mode": "navigate", "Sec-Fetch-Site": "cross-site",
 	} {
@@ -556,6 +567,9 @@ func run() error {
 	fmt.Println(string(brief))
 	if !*accept {
 		return nil
+	}
+	if err := checkTermsCountry(plan.Country, *country); err != nil {
+		return err
 	}
 	if *expectedTerms != plan.Country+":"+plan.ICloudVersion+":"+plan.MediaVersion {
 		return fmt.Errorf("terms page differs from the explicitly approved versions; update not submitted")

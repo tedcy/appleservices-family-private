@@ -246,6 +246,12 @@ func (s *Server) addAccount(ctx context.Context, creds credentials) (control.Res
 	if s.registryNote != "" {
 		return control.Result{Message: s.registryNote + "；修复后请重启面板"}, ""
 	}
+	s.proxyMu.Lock()
+	newAccountSettings, err := s.loadGlobalProxyLocked()
+	s.proxyMu.Unlock()
+	if err != nil {
+		return control.Result{Message: err.Error()}, ""
+	}
 	s.accountsMu.Lock()
 	requested := strings.TrimSpace(creds.AppleID)
 	requestedName := strings.SplitN(requested, "@", 2)[0]
@@ -281,7 +287,12 @@ func (s *Server) addAccount(ctx context.Context, creds credentials) (control.Res
 		s.accountsMu.Unlock()
 		return control.Result{Message: "无法建立新账号的邮箱任务"}, ""
 	}
-	if s.effectiveGlobalProxy() != "" {
+	store := &itunesstatus.State{AppleID: entry.AppleID, TargetCountry: newAccountSettings.DefaultCountry, Phase: "pending", Message: "等待首次 iTunes Store 开通"}
+	if err := store.Save(dir); err != nil {
+		s.accountsMu.Unlock()
+		return control.Result{Message: "无法保存新账号的默认地区"}, ""
+	}
+	if proxy := publicFromGlobalProxy(newAccountSettings); proxy.Enabled && proxy.Configured {
 		_ = markOnboardingProxy(dir)
 	}
 	entries = append(entries, entry)
